@@ -6,7 +6,7 @@ mode. The wheels must listen on cmd_vel_robot (mobile_manipulation.launch.py
 manual_control:=true does that and includes this file)."""
 
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument
+from launch.actions import DeclareLaunchArgument, Shutdown
 from launch.conditions import IfCondition
 from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
@@ -63,6 +63,8 @@ def generate_launch_description():
             executable='control_gui.py',
             name='control_gui',
             output='screen',
+            # Closing the control window ends the whole session
+            on_exit=Shutdown(),
             condition=IfCondition(control_gui),
         ),
 

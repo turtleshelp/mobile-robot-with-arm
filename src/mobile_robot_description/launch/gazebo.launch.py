@@ -123,6 +123,11 @@ def generate_launch_description():
             'extra_gazebo_args': '-u',
             # gui:=false runs without the Gazebo window (much less CPU)
             'gui': LaunchConfiguration('gui'),
+            # If the simulator crashes or its window is closed, shut the
+            # whole launch down instead of leaving the other nodes and
+            # windows running
+            'server_required': 'true',
+            'gui_required': 'true',
         }.items()
     )
 
