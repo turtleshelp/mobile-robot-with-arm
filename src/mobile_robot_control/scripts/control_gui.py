@@ -46,12 +46,12 @@ MODE_TEXT = {
 }
 
 STYLE = """
-QWidget { font-size: 13px; color: #2c2c2a; background: #faf9f5; }
+QWidget { font-size: 12px; color: #2c2c2a; background: #faf9f5; }
 QFrame#pane { background: #f1efe8; border-radius: 8px; }
-QLabel#caption { color: #5f5e5a; font-size: 12px; background: transparent; }
+QLabel#caption { color: #5f5e5a; font-size: 11px; background: transparent; }
 QLabel#value { background: transparent; }
 QLabel#video { background: #2c2c2a; border-radius: 8px; color: #b4b2a9; }
-QPushButton { padding: 10px 14px; border: 1px solid #b4b2a9;
+QPushButton { padding: 6px 10px; border: 1px solid #b4b2a9;
               border-radius: 8px; background: #ffffff; }
 QPushButton:hover { background: #f1efe8; }
 QPushButton[mode="true"]:checked { border: 2px solid #185fa5;
@@ -150,9 +150,11 @@ class GuiNode(Node):
                 max_speed=self.max_speed)
 
 
-def to_pixmap(msg, width):
+def to_pixmap(msg, width, height):
+    """The image scaled to fit (width, height), keeping its aspect."""
     if msg is None or msg.encoding not in ('rgb8', 'bgr8'):
         return None
+    width, height = max(32, width), max(24, height)
     arr = np.frombuffer(msg.data, dtype=np.uint8)
     arr = arr.reshape(msg.height, msg.step)[:, :msg.width * 3]
     arr = arr.reshape(msg.height, msg.width, 3)
@@ -161,8 +163,8 @@ def to_pixmap(msg, width):
     arr = np.ascontiguousarray(arr)
     img = QImage(arr.data, msg.width, msg.height, msg.width * 3,
                  QImage.Format_RGB888).copy()
-    return QPixmap.fromImage(img).scaledToWidth(
-        width, Qt.SmoothTransformation)
+    return QPixmap.fromImage(img).scaled(
+        width, height, Qt.KeepAspectRatio, Qt.SmoothTransformation)
 
 
 class Pane(QFrame):
@@ -171,7 +173,7 @@ class Pane(QFrame):
         super().__init__()
         self.setObjectName('pane')
         self.grid = QGridLayout(self)
-        self.grid.setContentsMargins(12, 10, 12, 10)
+        self.grid.setContentsMargins(10, 6, 10, 6)
         cap = QLabel(title)
         cap.setObjectName('caption')
         self.grid.addWidget(cap, 0, 0, 1, 2)
@@ -184,6 +186,7 @@ class Pane(QFrame):
         val = QLabel('-')
         val.setObjectName('value')
         val.setAlignment(Qt.AlignRight)
+        val.setWordWrap(True)
         self.grid.addWidget(name, r, 0)
         self.grid.addWidget(val, r, 1)
         self.rows[key] = val
@@ -196,15 +199,15 @@ GUIDE_STYLE = """
 QFrame#guide { background: #ffffff; border: 1px solid #d3d1c7;
                border-radius: 10px; }
 QLabel { background: transparent; }
-QLabel#ghead { font-weight: 600; font-size: 14px; }
-QLabel#gsub { color: #5f5e5a; font-size: 12px; }
+QLabel#ghead { font-weight: 600; font-size: 13px; }
+QLabel#gsub { color: #5f5e5a; font-size: 11px; }
 QFrame#grow { border-radius: 6px; background: transparent; }
 QFrame#grow[on="left"] { background: #e1f5ee; }
 QFrame#grow[on="right"] { background: #eeedfe; }
 QFrame#grow[on="stop"] { background: #faece7; }
 QLabel#gesture { font-weight: 600; }
 QLabel#action { color: #444441; }
-QLabel#live { color: #5f5e5a; font-size: 12px; }
+QLabel#live { color: #5f5e5a; font-size: 11px; }
 """
 
 # (row key, gesture, what it does)
@@ -232,10 +235,10 @@ class GestureGuide(QFrame):
         super().__init__()
         self.setObjectName('guide')
         self.setStyleSheet(GUIDE_STYLE)
-        self.setFixedWidth(340)
+        self.setFixedWidth(280)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(14, 12, 14, 12)
-        lay.setSpacing(6)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(3)
 
         title = QLabel('Gesture guide')
         title.setObjectName('ghead')
@@ -264,7 +267,7 @@ class GestureGuide(QFrame):
         lay.addStretch()
 
     def _section(self, lay, head, sub, rows):
-        lay.addSpacing(8)
+        lay.addSpacing(4)
         h = QLabel(head)
         h.setObjectName('ghead')
         lay.addWidget(h)
@@ -276,7 +279,7 @@ class GestureGuide(QFrame):
             row = QFrame()
             row.setObjectName('grow')
             rl = QVBoxLayout(row)
-            rl.setContentsMargins(8, 4, 8, 4)
+            rl.setContentsMargins(6, 2, 6, 2)
             rl.setSpacing(0)
             g = QLabel(gesture)
             g.setObjectName('gesture')
@@ -354,10 +357,10 @@ class ControlWindow(QWidget):
         self.setFocusPolicy(Qt.StrongFocus)
 
         outer = QHBoxLayout(self)
-        outer.setContentsMargins(14, 14, 14, 14)
-        outer.setSpacing(14)
+        outer.setContentsMargins(10, 10, 10, 10)
+        outer.setSpacing(10)
         root = QVBoxLayout()
-        root.setSpacing(10)
+        root.setSpacing(7)
         outer.addLayout(root, 1)
         self.guide = GestureGuide()
         outer.addWidget(self.guide)
@@ -366,7 +369,7 @@ class ControlWindow(QWidget):
         head = QHBoxLayout()
         title = QLabel('Mobile robot control')
         f = QFont()
-        f.setPointSize(13)
+        f.setPointSize(11)
         f.setBold(True)
         title.setFont(f)
         head.addWidget(title)
@@ -441,6 +444,7 @@ class ControlWindow(QWidget):
             'Keyboard mode: W/S drive, A/D turn, I/K arm up/down, '
             'J/L swing, U/O reach, Space gripper, H home, Esc stop')
         keys.setObjectName('caption')
+        keys.setWordWrap(True)
         root.addWidget(keys)
 
         self.timer = QTimer(self)
@@ -455,7 +459,7 @@ class ControlWindow(QWidget):
         label = QLabel(empty)
         label.setObjectName('video')
         label.setAlignment(Qt.AlignCenter)
-        label.setMinimumSize(480, 300)
+        label.setMinimumSize(240, 150)
         label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         box.addWidget(label)
         layout.addLayout(box, 1)
@@ -561,7 +565,7 @@ class ControlWindow(QWidget):
 
         for label, msg in ((self.webcam, snap['webcam']),
                            (self.camera, snap['camera'])):
-            pm = to_pixmap(msg, max(200, label.width() - 4))
+            pm = to_pixmap(msg, label.width() - 4, label.height() - 4)
             if pm is not None:
                 label.setPixmap(pm)
 
@@ -607,7 +611,11 @@ def main(args=None):
 
     app = QApplication(sys.argv)
     win = ControlWindow(node)
-    win.resize(1460, 800)
+    # Start at about two thirds of the screen; the window can be made
+    # smaller (the videos shrink) or larger
+    avail = app.primaryScreen().availableGeometry()
+    win.resize(min(1200, int(avail.width() * 0.66)),
+               min(720, int(avail.height() * 0.75)))
     win.show()
     win.setFocus()
     code = app.exec()
