@@ -27,8 +27,8 @@ from geometry_msgs.msg import PointStamped, Twist
 from sensor_msgs.msg import Image, JointState
 from std_msgs.msg import Bool, Empty, Float32, String
 
-from PySide6.QtCore import QSize, Qt, QTimer
-from PySide6.QtGui import QFont, QImage, QPixmap
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton,
     QSizePolicy, QSlider, QVBoxLayout, QWidget,
@@ -198,7 +198,7 @@ class Pane(QFrame):
         self.setObjectName('pane')
         # Never squeeze the status rows (their texts wrap)
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
-        self.setMinimumHeight(128)
+        self.setMinimumHeight(140)
         self.grid = QGridLayout(self)
         self.grid.setContentsMargins(10, 6, 10, 6)
         cap = QLabel(title)
@@ -226,97 +226,205 @@ GUIDE_STYLE = """
 QFrame#guide { background: #ffffff; border: 1px solid #d3d1c7;
                border-radius: 10px; }
 QLabel { background: transparent; }
-QLabel#ghead { font-weight: 600; font-size: 13px; }
+QLabel#ghead { font-weight: 600; font-size: 12px; }
 QLabel#gsub { color: #5f5e5a; font-size: 11px; }
-QFrame#grow { border-radius: 6px; background: transparent; }
-QFrame#grow[on="left"] { background: #e1f5ee; }
-QFrame#grow[on="right"] { background: #eeedfe; }
-QFrame#grow[on="stop"] { background: #faece7; }
-QLabel#gesture { font-weight: 600; }
-QLabel#action { color: #444441; }
+QLabel#lefthead { font-weight: 600; color: #0f6e56; }
+QLabel#righthead { font-weight: 600; color: #534ab7; }
+QFrame#grow { border-radius: 8px; background: #faf9f5;
+              border: 1px solid #f1efe8; }
+QFrame#grow[on="left"] { background: #e1f5ee; border: 1px solid #5dcaa5; }
+QFrame#grow[on="right"] { background: #eeedfe; border: 1px solid #afa9ec; }
+QFrame#grow[on="stop"] { background: #faece7; border: 1px solid #f0997b; }
+QLabel#gesture { font-weight: 600; font-size: 11px; }
+QLabel#action { color: #444441; font-size: 11px; }
 QLabel#live { color: #5f5e5a; font-size: 11px; }
 """
 
-# (row key, gesture, what it does)
+TEAL = ('#1D9E75', '#E1F5EE', '#085041')      # stroke, fill, dark
+PURPLE = ('#7F77DD', '#EEEDFE', '#3C3489')
+CORAL = ('#D85A30', '#FAECE7', '#712B13')
+
+# (key, hand shape, motion, colors, gesture, what it does)
 LEFT_ROWS = [
-    ('l_fwd', 'Open hand, move up', 'Drive forward'),
-    ('l_back', 'Open hand, move down', 'Drive backward'),
-    ('l_turn', 'Open hand, move left / right', 'Turn left / right'),
-    ('l_still', 'Open hand in the circle', 'Stand still'),
-    ('l_fist', 'Fist', 'Stop the base'),
+    ('l_fwd', 'open', 'up', TEAL, 'Move up', 'Drive forward'),
+    ('l_back', 'open', 'down', TEAL, 'Move down', 'Drive backward'),
+    ('l_turn', 'open', 'sideways', TEAL, 'Left / right', 'Turn'),
+    ('l_still', 'open', 'still', TEAL, 'In the circle', 'Stand still'),
+    ('l_fist', 'fist', 'none', CORAL, 'Fist', 'Stop the base'),
 ]
 RIGHT_ROWS = [
-    ('r_move', 'Open hand, move around', 'Arm follows: left/right '
-     'swings, up/down lifts'),
-    ('r_reach', 'Hand closer / further', 'Reach out / pull in'),
-    ('r_pinch', 'Pinch thumb and index', 'Close gripper (grab)'),
-    ('r_open', 'Open the hand again', 'Open gripper (release)'),
-    ('r_fist', 'Fist', 'Freeze the arm'),
+    ('r_move', 'open', 'around', PURPLE, 'Move around',
+     'Arm follows'),
+    ('r_reach', 'open', 'closer', PURPLE, 'Closer / further',
+     'Reach out / in'),
+    ('r_pinch', 'pinch', 'none', PURPLE, 'Pinch', 'Grab (close)'),
+    ('r_open', 'open', 'none', PURPLE, 'Open hand', 'Release (open)'),
+    ('r_fist', 'fist', 'none', CORAL, 'Fist', 'Freeze the arm'),
 ]
+
+
+class HandIcon(QWidget):
+    """A drawn hand gesture (open hand, fist or pinch) with an arrow for
+    the motion, so the guide reads without words."""
+
+    def __init__(self, shape, motion, colors, size=58):
+        super().__init__()
+        self.shape, self.motion = shape, motion
+        self.stroke, self.fill, self.dark = (QColor(c) for c in colors)
+        self.setFixedSize(size, size)
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        s = self.width() / 64.0
+        p.scale(s, s)
+
+        pen = QPen(self.dark, 1.6)
+        pen.setJoinStyle(Qt.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(self.fill)
+        {'open': self._open, 'fist': self._fist,
+         'pinch': self._pinch}[self.shape](p)
+        self._motion(p)
+        p.end()
+
+    @staticmethod
+    def _finger(p, x, top, bottom, w=6.0):
+        p.drawRoundedRect(QRectF(x, top, w, bottom - top), w / 2, w / 2)
+
+    def _open(self, p):
+        for x, top in ((21, 14), (27.5, 11), (34, 12), (40.5, 16)):
+            self._finger(p, x, top, 36)
+        p.save()                                   # thumb, angled out
+        p.translate(20, 40)
+        p.rotate(-50)
+        self._finger(p, -3, -15, 2, 6.5)
+        p.restore()
+        p.drawRoundedRect(QRectF(19, 30, 29, 22), 8, 8)
+
+    def _fist(self, p):
+        p.drawRoundedRect(QRectF(18, 20, 30, 30), 10, 10)
+        for x in (24, 30.5, 37):                   # knuckle lines
+            p.drawLine(QPointF(x + 2.5, 22), QPointF(x + 2.5, 31))
+        p.drawRoundedRect(QRectF(17, 33, 22, 8), 4, 4)   # thumb across
+
+    def _pinch(self, p):
+        for x, top in ((29, 12), (35.5, 14), (42, 18)):
+            self._finger(p, x, top, 36)
+        p.drawRoundedRect(QRectF(22, 30, 27, 22), 8, 8)
+        p.setBrush(Qt.NoBrush)                     # thumb + index ring
+        ring = QPen(self.dark, 3.2)
+        ring.setCapStyle(Qt.RoundCap)
+        p.setPen(ring)
+        p.drawEllipse(QRectF(12, 18, 15, 15))
+        p.setPen(QPen(self.dark, 1.6))
+        p.setBrush(self.fill)
+
+    def _arrow(self, p, x1, y1, x2, y2):
+        pen = QPen(self.stroke, 2.4)
+        pen.setCapStyle(Qt.RoundCap)
+        p.setPen(pen)
+        p.drawLine(QPointF(x1, y1), QPointF(x2, y2))
+        a = math.atan2(y2 - y1, x2 - x1)
+        for da in (2.6, -2.6):
+            p.drawLine(QPointF(x2, y2), QPointF(x2 + 5 * math.cos(a + da),
+                                                y2 + 5 * math.sin(a + da)))
+
+    def _motion(self, p):
+        m = self.motion
+        if m == 'up':
+            self._arrow(p, 56, 40, 56, 8)
+        elif m == 'down':
+            self._arrow(p, 56, 8, 56, 40)
+        elif m == 'sideways':
+            self._arrow(p, 18, 59, 4, 59)
+            self._arrow(p, 46, 59, 60, 59)
+        elif m == 'still':
+            pen = QPen(self.stroke, 1.6, Qt.DashLine)
+            p.setPen(pen)
+            p.setBrush(Qt.NoBrush)
+            p.drawEllipse(QRectF(6, 4, 52, 56))
+        elif m == 'around':
+            self._arrow(p, 58, 26, 58, 6)
+            self._arrow(p, 58, 34, 58, 54)
+            self._arrow(p, 14, 59, 3, 59)
+        elif m == 'closer':
+            self._arrow(p, 50, 14, 60, 4)
+            self._arrow(p, 14, 14, 4, 4)
+            self._arrow(p, 50, 50, 60, 60)
 
 
 class GestureGuide(QFrame):
-    """Gesture cheat sheet; highlights what the camera sees right now."""
+    """Illustrated gesture guide; highlights what the camera sees now."""
 
     def __init__(self):
         super().__init__()
         self.setObjectName('guide')
         self.setStyleSheet(GUIDE_STYLE)
-        self.setFixedWidth(280)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(10, 8, 10, 8)
-        lay.setSpacing(3)
+        lay.setSpacing(5)
 
+        head = QHBoxLayout()
         title = QLabel('Gesture guide')
         title.setObjectName('ghead')
-        lay.addWidget(title)
+        head.addWidget(title)
         self.live = QLabel('Choose "Manual: gestures" to use them.')
         self.live.setObjectName('live')
-        self.live.setWordWrap(True)
-        lay.addWidget(self.live)
+        head.addWidget(self.live, 1)
+        lay.addLayout(head)
 
         self.rows = {}
-        self._section(lay, 'Left hand: drive the base',
-                      'Left half of the webcam image. Further from the '
-                      'circle = faster.', LEFT_ROWS)
-        self._section(lay, 'Right hand: move the arm',
-                      'Right half of the webcam image.', RIGHT_ROWS)
+        self._section(lay, 'Left hand', 'lefthead',
+                      'drives the base (left side of the picture)',
+                      LEFT_ROWS)
+        self._section(lay, 'Right hand', 'righthead',
+                      'moves the arm (right side of the picture)',
+                      RIGHT_ROWS)
 
         safety = QLabel(
-            'Safety: no hand in view stops the base and freezes the arm. '
-            'Switching to gestures never moves the gripper by itself; '
-            'change the gesture deliberately (hold it briefly). '
-            'Red Stop button or Esc stops everything.')
+            'No hand in view stops the base and freezes the arm. Hold a '
+            'new gesture briefly; switching modes never moves the gripper. '
+            'Red Stop or Esc stops everything.')
         safety.setObjectName('gsub')
         safety.setWordWrap(True)
-        lay.addSpacing(6)
         lay.addWidget(safety)
-        lay.addStretch()
 
-    def _section(self, lay, head, sub, rows):
-        lay.addSpacing(4)
+    def _section(self, lay, head, head_style, sub, rows):
+        row_lay = QHBoxLayout()
+        row_lay.setSpacing(6)
+        label = QVBoxLayout()
         h = QLabel(head)
-        h.setObjectName('ghead')
-        lay.addWidget(h)
+        h.setObjectName(head_style)
         s = QLabel(sub)
         s.setObjectName('gsub')
         s.setWordWrap(True)
-        lay.addWidget(s)
-        for key, gesture, action in rows:
-            row = QFrame()
-            row.setObjectName('grow')
-            rl = QVBoxLayout(row)
-            rl.setContentsMargins(6, 2, 6, 2)
-            rl.setSpacing(0)
+        label.addWidget(h)
+        label.addWidget(s)
+        label.addStretch()
+        box = QWidget()
+        box.setLayout(label)
+        box.setFixedWidth(104)
+        row_lay.addWidget(box)
+        for key, shape, motion, colors, gesture, action in rows:
+            card = QFrame()
+            card.setObjectName('grow')
+            cl = QVBoxLayout(card)
+            cl.setContentsMargins(4, 4, 4, 4)
+            cl.setSpacing(1)
+            cl.addWidget(HandIcon(shape, motion, colors), 0, Qt.AlignHCenter)
             g = QLabel(gesture)
             g.setObjectName('gesture')
+            g.setAlignment(Qt.AlignHCenter)
             a = QLabel(action)
             a.setObjectName('action')
-            a.setWordWrap(True)
-            rl.addWidget(g)
-            rl.addWidget(a)
-            lay.addWidget(row)
-            self.rows[key] = row
+            a.setAlignment(Qt.AlignHCenter)
+            cl.addWidget(g)
+            cl.addWidget(a)
+            row_lay.addWidget(card, 1)
+            self.rows[key] = card
+        lay.addLayout(row_lay)
 
     def _highlight(self, on):
         for key, row in self.rows.items():
@@ -389,8 +497,6 @@ class ControlWindow(QWidget):
         root = QVBoxLayout()
         root.setSpacing(7)
         outer.addLayout(root, 1)
-        self.guide = GestureGuide()
-        outer.addWidget(self.guide)
 
         # Header
         head = QHBoxLayout()
@@ -473,8 +579,10 @@ class ControlWindow(QWidget):
         keys.setObjectName('caption')
         keys.setWordWrap(True)
         root.addWidget(keys)
-        # Any extra height when the window is enlarged goes below the
-        # panels, not around the video pictures
+        self.guide = GestureGuide()
+        root.addWidget(self.guide)
+        # Any extra height when the window is enlarged goes to the
+        # bottom, not around the video pictures
         root.addStretch(1)
 
         self.timer = QTimer(self)
@@ -641,12 +749,19 @@ def main(args=None):
     win = ControlWindow(node)
     # Start at about two thirds of the screen; the window can be made
     # smaller (the videos shrink) or larger
+    # Widest window (up to two thirds of the screen) whose contents fit
+    # in 88 % of the screen height
     avail = app.primaryScreen().availableGeometry()
     width = min(1200, int(avail.width() * 0.66))
+    min_w = win.minimumSizeHint().width()
+    while (width > min_w
+           and win.layout().totalHeightForWidth(width)
+           > avail.height() * 0.88):
+        width -= 20
     height = win.layout().totalHeightForWidth(width)
     if height <= 0:
         height = win.sizeHint().height()
-    win.resize(width, min(height, int(avail.height() * 0.9)))
+    win.resize(width, min(height, avail.height()))
     win.show()
     win.setFocus()
     code = app.exec()
