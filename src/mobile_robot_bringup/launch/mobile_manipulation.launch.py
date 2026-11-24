@@ -6,8 +6,12 @@ import os
 from ament_index_python.packages import get_package_share_directory
 
 from launch import LaunchDescription
-from launch.actions import IncludeLaunchDescription, TimerAction, LogInfo
+from launch.actions import (
+    DeclareLaunchArgument, IncludeLaunchDescription, TimerAction, LogInfo,
+)
+from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.substitutions import LaunchConfiguration, PythonExpression
 
 from launch_ros.actions import Node
 
@@ -53,6 +57,13 @@ def generate_launch_description():
     # Gazebo + robot
     # =====================================
 
+    # With manual control the control mux sits in front of the wheels:
+    # they obey cmd_vel_robot, and Nav2 / the mission go through the mux
+    manual_control = LaunchConfiguration('manual_control')
+    wheel_topic = PythonExpression([
+        "'cmd_vel_robot' if '", manual_control, "' == 'true' else 'cmd_vel'"
+    ])
+
     gazebo = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
             os.path.join(
@@ -60,7 +71,19 @@ def generate_launch_description():
                 'launch',
                 'gazebo.launch.py'
             )
-        )
+        ),
+        launch_arguments={'cmd_vel_topic': wheel_topic}.items()
+    )
+
+    control = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(
+            os.path.join(
+                get_package_share_directory('mobile_robot_control'),
+                'launch',
+                'manual_control.launch.py'
+            )
+        ),
+        condition=IfCondition(manual_control)
     )
 
     # =====================================
@@ -140,11 +163,20 @@ def generate_launch_description():
 
     return LaunchDescription([
 
+        DeclareLaunchArgument(
+            'manual_control',
+            default_value='false',
+            description='Add the control GUI, gesture and keyboard control '
+                        'and the interactive mission (mobile_robot_control)'
+        ),
+
         LogInfo(
             msg='[Bringup] Starting Gazebo and robot controllers...'
         ),
 
         gazebo,
+
+        control,
 
         cube_detector,
 

@@ -26,6 +26,14 @@ RUN apt-get update \
     && rosdep install --from-paths /tmp/src --ignore-src -r -y --rosdistro humble \
     && rm -rf /tmp/src /var/lib/apt/lists/*
 
+# Manual control (mobile_robot_control): MediaPipe hand tracking and the
+# PySide6 GUI. numpy stays below 2 for ROS Humble's compiled modules.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      python3-pip libxcb-cursor0 libxkbcommon-x11-0 v4l-utils \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip3 install --no-cache-dir "numpy<2" "mediapipe==0.10.14" \
+         "PySide6==6.7.3"
+
 # A user matching the host user, so files written to the mounted
 # workspace (build/, install/, log/) belong to you, not root.
 RUN groupadd -g ${USER_GID} ${USERNAME} \

@@ -102,7 +102,10 @@ def generate_launch_description():
     )
 
     robot_description = ParameterValue(
-        Command(['xacro ', xacro_file]),
+        Command([
+            'xacro ', xacro_file,
+            ' cmd_vel_topic:=', LaunchConfiguration('cmd_vel_topic'),
+        ]),
         value_type=str
     )
 
@@ -205,6 +208,13 @@ def generate_launch_description():
             'gui',
             default_value='true',
             description='Show the Gazebo window (false = headless)'
+        ),
+
+        DeclareLaunchArgument(
+            'cmd_vel_topic',
+            default_value='cmd_vel',
+            description='Topic the wheels obey (cmd_vel_robot when the '
+                        'control mux is in front of them)'
         ),
 
         DeclareLaunchArgument(

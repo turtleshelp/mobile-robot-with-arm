@@ -32,7 +32,20 @@ from moveit_msgs.msg import (
 )
 from moveit_msgs.msg import MoveItErrorCodes
 
+from std_msgs.msg import Bool, String
 from std_srvs.srv import Trigger
+from rclpy.qos import DurabilityPolicy, QoSProfile
+
+from mobile_robot_control import arm_kinematics
+
+
+class MissionPaused(Exception):
+    """Raised out of whatever the mission is waiting on when the control
+    mode leaves 'auto' (see wait_for_auto)."""
+
+
+def latched():
+    return QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
 
 
 class MobileManipulationMission(Node):
@@ -245,6 +258,34 @@ class MobileManipulationMission(Node):
         self.staging_distance = 0.70
         self.pedestal_width = 0.25
 
+        # =====================================
+        # Manual control integration
+        #
+        # With wait_for_auto the mission runs only while the control
+        # mode is 'auto' (see mobile_robot_control): leaving it cancels
+        # the current motion and pauses; coming back resumes from the
+        # last safe step. Without it the mission runs once, as before.
+        # =====================================
+
+        self.declare_parameter('wait_for_auto', False)
+        self.wait_for_auto = self.get_parameter('wait_for_auto').value
+
+        self.control_mode = None
+        self.phase_running = False
+        self._active_goal = None
+        self.held = False
+        self.delivered = False
+
+        self.held_pub = self.create_publisher(Bool, '/grasp/held', latched())
+        self.state_pub = self.create_publisher(String, '/mission/state',
+                                               latched())
+
+        if self.wait_for_auto:
+            self.create_subscription(String, '/control_mode',
+                                     self._mode_cb, latched())
+            self.create_subscription(Bool, '/grasp/held',
+                                     self._held_cb, latched())
+
     # =========================================
     # Wait for all required action servers
     # =========================================
@@ -320,38 +361,10 @@ class MobileManipulationMission(Node):
         """Joint angles that put end_effector_link at (x, y, z) in
         base_footprint with the gripper at the given pitch
         (0 = horizontal, positive = tilted up). Elbow-up solution.
-        Returns None if unreachable or outside joint limits."""
+        Returns None if unreachable or outside joint limits.
+        Shared with manual control (mobile_robot_control)."""
 
-        q1 = math.atan2(y, x - self.j1_x)
-        r = math.hypot(x - self.j1_x, y)
-
-        wx = r - self.ee_len * math.cos(pitch)
-        wz = (z - self.sh_z) - self.ee_len * math.sin(pitch)
-
-        a = self.link_a
-        b = self.link_b
-        c = (wx * wx + wz * wz - a * a - b * b) / (2.0 * a * b)
-
-        if abs(c) > 1.0:
-            return None
-
-        delta = math.acos(c)
-        t1 = math.atan2(wz, wx) + math.atan2(
-            b * math.sin(delta), a + b * math.cos(delta)
-        )
-        t2 = t1 - delta
-
-        q2 = self.link_a_angle - t1
-        q3 = -t2 - q2
-        q4 = -pitch + t2
-
-        q = [q1, q2, q3, q4]
-
-        for v, (lo, hi) in zip(q, self.joint_limits):
-            if not (lo <= v <= hi):
-                return None
-
-        return q
+        return arm_kinematics.ik(x, y, z, pitch)
 
     def arm_to_point(self, x, y, z, name):
 
@@ -397,16 +410,7 @@ class MobileManipulationMission(Node):
 
     def fingertip(self, q):
         """Fingertip x and end-effector z in base_footprint (FK)."""
-        q1, q2, q3, q4 = q
-        t1 = self.link_a_angle - q2
-        t2 = -(q2 + q3)
-        t3 = -(q2 + q3 + q4)
-        r = (self.link_a * math.cos(t1) + self.link_b * math.cos(t2)
-             + self.ee_len * math.cos(t3))
-        z = (self.link_a * math.sin(t1) + self.link_b * math.sin(t2)
-             + self.ee_len * math.sin(t3))
-        tip = r + 0.021 * math.cos(t3)
-        return self.j1_x + tip * math.cos(q1), self.sh_z + z
+        return arm_kinematics.fingertip(q)
 
     def send_trajectory(self, waypoints, duration, name):
 
@@ -431,8 +435,10 @@ class MobileManipulationMission(Node):
             self.get_logger().error(f'{name}: trajectory rejected')
             return False
 
+        self._active_goal = handle
         res = handle.get_result_async()
         rclpy.spin_until_future_complete(self, res)
+        self._active_goal = None
         result = res.result()
 
         if result is None or result.result.error_code != 0:
@@ -560,6 +566,7 @@ class MobileManipulationMission(Node):
             return False
 
         self.get_logger().info(f'Grasp OK: {msg}')
+        self._set_held(True)
 
         if not self.arm_line(grasp, lift, 'LIFT'):
             return False
@@ -625,6 +632,8 @@ class MobileManipulationMission(Node):
             return False
 
         self.get_logger().info('Cube released.')
+        self._set_held(False)
+        self.delivered = True
 
         if not self.arm_line(place, retreat, 'RETREAT'):
             return False
@@ -1213,6 +1222,7 @@ class MobileManipulationMission(Node):
             'Navigation goal accepted.'
         )
 
+        self._active_goal = goal_handle
         result_future = goal_handle.get_result_async()
 
         rclpy.spin_until_future_complete(
@@ -1220,6 +1230,7 @@ class MobileManipulationMission(Node):
             result_future
         )
 
+        self._active_goal = None
         result = result_future.result()
 
         if (
@@ -1318,6 +1329,7 @@ class MobileManipulationMission(Node):
 
             return False
 
+        self._active_goal = goal_handle
         result_future = goal_handle.get_result_async()
 
         rclpy.spin_until_future_complete(
@@ -1325,6 +1337,7 @@ class MobileManipulationMission(Node):
             result_future
         )
 
+        self._active_goal = None
         action_result = result_future.result()
 
         if action_result is None:
@@ -1495,6 +1508,148 @@ class MobileManipulationMission(Node):
 
         return True
 
+    # =========================================
+    # Interactive mission (wait_for_auto)
+    # =========================================
+
+    def _mode_cb(self, msg):
+        self.control_mode = msg.data
+        if self.phase_running and msg.data != 'auto':
+            # Leave whatever we are waiting on: stop the current motion
+            # and unwind to run_interactive (the exception propagates
+            # out of the rclpy spin call the mission is blocked in).
+            self.phase_running = False
+            if self._active_goal is not None:
+                self._active_goal.cancel_goal_async()
+                self._active_goal = None
+            self._stop()
+            raise MissionPaused(msg.data)
+
+    def _held_cb(self, msg):
+        self.held = msg.data
+
+    def _set_held(self, held):
+        self.held = held
+        self.held_pub.publish(Bool(data=held))
+
+    def _publish_state(self, text):
+        self.state_pub.publish(String(data=text))
+        self.get_logger().info(f'Mission state: {text}')
+
+    def _wait_for_auto(self):
+        while rclpy.ok() and self.control_mode != 'auto':
+            rclpy.spin_once(self, timeout_sec=0.2)
+
+    def _phases(self):
+        return [
+            ('prepare', lambda: (
+                self.move_arm(self.arm_home, 'HOME')
+                and self.move_gripper(self.gripper_open, 'OPEN'))),
+            ('drive to pickup', lambda: self.navigate_to(
+                self.station_a['x'], self.station_a['y'],
+                self.station_a['yaw'])),
+            ('dock at pickup', lambda: self.dock_to_table(
+                'PICKUP PEDESTAL', at_staging=self.locate_cube)),
+            ('pick', self.pick_cube),
+            ('carry pose', lambda: self.arm_joint_move(
+                self.arm_home, 'CARRY / HOME')),
+            ('back up', self.back_up),
+            ('drive to drop', lambda: self.navigate_to(
+                self.station_b['x'], self.station_b['y'],
+                self.station_b['yaw'])),
+            ('dock at drop', lambda: self.dock_to_table('DROP PEDESTAL')),
+            ('place', self.place_cube),
+            ('home', lambda: self.arm_joint_move(self.arm_home, 'HOME')),
+            ('back up', self.back_up),
+        ]
+
+    def _resume_phase(self, p):
+        """Where to continue after an interruption in phase p. The
+        robot may have been driven and the arm moved by hand since, so
+        docking, picking and placing restart from their navigation step,
+        and what the cube is doing decides which half of the task is
+        left."""
+
+        if self.delivered:
+            return 10 if p < 10 else 11         # just back off
+        if self.held:
+            # Cube in the gripper: carry it to the drop pedestal. Back
+            # up first only if we stopped right at the pickup pedestal.
+            return 5 if p in (3, 4, 5) else 6
+        # No cube: (re)start from driving to the pickup pedestal
+        return 1
+
+    def _safe_arm(self):
+        """Arm to the carry/home pose (and gripper open unless holding
+        the cube) before driving off again after an interruption."""
+        if not self.arm_joint_move(self.arm_home, 'RESUME / HOME'):
+            return False
+        if not self.held and not self.delivered:
+            return self.move_gripper(self.gripper_open, 'OPEN')
+        return True
+
+    def run_interactive(self):
+
+        self.get_logger().info(
+            'Mobile Robot with Arm, by Muhammad Ali Sadiq '
+            '(github.com/turtleshelp/mobile-robot-with-arm)'
+        )
+        self._publish_state('starting: waiting for Nav2 and MoveIt')
+        self.wait_for_servers()
+        self.traj_client.wait_for_server()
+
+        phases = self._phases()
+        phase = 0
+        interrupted = False
+        status = 'ready: choose Automatic to start'
+
+        while rclpy.ok():
+
+            if self.control_mode != 'auto':
+                self._publish_state(status)
+                self._wait_for_auto()
+
+            try:
+                self.phase_running = True
+
+                if interrupted:
+                    self._publish_state('resuming: arm to carry pose')
+                    if not self._safe_arm():
+                        raise RuntimeError('could not move the arm home')
+                    phase = self._resume_phase(phase)
+                    interrupted = False
+
+                while phase < len(phases):
+                    name, step = phases[phase]
+                    self._publish_state(f'running: {name}')
+                    if not step():
+                        raise RuntimeError(f'{name} failed')
+                    phase += 1
+
+                self.phase_running = False
+                self.get_logger().info('MISSION COMPLETE')
+                self._publish_state('complete')
+                status = 'complete'
+                # Done: stay up so the state stays visible
+                while rclpy.ok():
+                    rclpy.spin_once(self, timeout_sec=0.5)
+
+            except MissionPaused as e:
+                interrupted = True
+                status = (f'paused ({phases[min(phase, len(phases) - 1)][0]})'
+                          f': choose Automatic to resume')
+                self.get_logger().warn(
+                    f'Mission paused: control mode is now {e}')
+
+            except RuntimeError as e:
+                self.phase_running = False
+                self._stop()
+                interrupted = True
+                status = f'failed: {e}; choose Automatic to retry'
+                self.get_logger().error(f'Mission step failed: {e}')
+                # Retry only on a fresh choice of Automatic
+                self.control_mode = None
+
 
 def main(args=None):
 
@@ -1502,7 +1657,14 @@ def main(args=None):
 
     node = MobileManipulationMission()
 
-    success = node.run_mission()
+    if node.wait_for_auto:
+        try:
+            node.run_interactive()
+        except KeyboardInterrupt:
+            pass
+        success = True
+    else:
+        success = node.run_mission()
 
     if not success:
         node.get_logger().error(

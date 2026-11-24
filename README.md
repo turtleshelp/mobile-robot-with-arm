@@ -176,6 +176,39 @@ docker/run.sh mission
 
 **GPU.** With an NVIDIA GPU, install the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) and run `sudo nvidia-ctk runtime configure --runtime=docker && sudo systemctl restart docker`; `run.sh` then renders on the NVIDIA GPU, also on laptops where the integrated GPU drives the screen. Without it, rendering runs on the CPU, which works but is noticeably slower. The container's Ubuntu 22.04 graphics drivers do not support recent Intel integrated GPUs (for example Arrow Lake), so these are not used by default; to try one anyway, run `docker/run.sh stop` and then `GPU=intel docker/run.sh sim`. The GPU choice is made when the container starts.
 
+## Manual control: hand gestures, keyboard and GUI
+
+The robot can also be driven by hand, and the arm moved, with hand gestures in front of a webcam or with the keyboard. A control GUI switches between automatic and manual control at any time.
+
+```bash
+# Simulation, control GUI, gesture and keyboard control, and the mission
+docker/run.sh control            # with Docker (CAMERA=/dev/video2 picks another webcam)
+ros2 launch mobile_robot_bringup mobile_manipulation.launch.py manual_control:=true
+```
+
+The GUI starts in **Stopped**. Its mode buttons choose who controls the robot:
+
+| Mode | What drives the robot |
+|---|---|
+| Automatic | the pick-and-place mission (Nav2, docking, arm) |
+| Manual: gestures | your hands in front of the webcam |
+| Manual: keyboard | the keys below, while the GUI window has focus |
+| Stop (red button, or Esc) | nothing: the robot stands still |
+
+Leaving Automatic pauses the mission: its current motion is cancelled. Choosing Automatic again resumes it from the last safe step, using what happened in between: if the cube is in the gripper (also after a manual grasp), the robot carries it to the drop pedestal; otherwise it starts again from driving to the pickup pedestal.
+
+**Gestures.** The mirrored webcam image is split in two halves. The left hand drives the base like a joystick: move it up, down, left or right of the circle to drive forward, back or turn, further for faster. The right hand moves the arm: side to side swings it, up and down sets the height, and moving the hand closer to the camera reaches further. Pinch thumb and index finger to close the gripper, open the hand to open it. A fist stops the base (left) or freezes the arm (right); a hand that leaves the view stops it too.
+
+**Keyboard.** `W`/`S` drive, `A`/`D` turn, `I`/`K` arm up/down, `J`/`L` swing the arm, `U`/`O` reach in/out, `Space` closes or opens the gripper, `H` moves the arm home, `Esc` stops.
+
+**Safety.** Exactly one source commands the wheels at a time (`control_mux`); manual commands are scaled by the speed slider (at most the robot's 0.22 m/s), acceleration-limited, and replaced by a stop if they stop arriving for 0.3 s. The arm follows its target at up to 0.10 m/s through the same inverse kinematics as the mission, stays inside a workspace it can reach, and stops at the last reachable point if asked to go further.
+
+| Package | Contents |
+|---|---|
+| `mobile_robot_control` | control mux, arm teleop, gesture node (MediaPipe Hands), control GUI (PySide6), shared arm kinematics |
+
+Without `manual_control:=true` nothing changes: Nav2 drives the wheels directly and the mission runs once, as above.
+
 ## Results
 
 Every run starts a fresh simulation, and a run only counts as a success if Gazebo shows the cube upright on the drop pedestal afterwards.
