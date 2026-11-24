@@ -27,7 +27,7 @@ from geometry_msgs.msg import PointStamped, Twist
 from sensor_msgs.msg import Image, JointState
 from std_msgs.msg import Bool, Empty, Float32, String
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QFont, QImage, QPixmap
 from PySide6.QtWidgets import (
     QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton,
@@ -167,11 +167,38 @@ def to_pixmap(msg, width, height):
         width, height, Qt.KeepAspectRatio, Qt.SmoothTransformation)
 
 
+class VideoLabel(QLabel):
+    """Video view that always keeps the images' 4:3 shape, so there are
+    no black bars around the picture."""
+
+    ASPECT = 3.0 / 4.0
+
+    def __init__(self, text):
+        super().__init__(text)
+        policy = QSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        policy.setHeightForWidth(True)
+        self.setSizePolicy(policy)
+        self.setMinimumWidth(240)
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, width):
+        return int(round(width * self.ASPECT))
+
+    def sizeHint(self):
+        w = max(320, super().sizeHint().width())
+        return QSize(w, self.heightForWidth(w))
+
+
 class Pane(QFrame):
 
     def __init__(self, title):
         super().__init__()
         self.setObjectName('pane')
+        # Never squeeze the status rows (their texts wrap)
+        self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
+        self.setMinimumHeight(128)
         self.grid = QGridLayout(self)
         self.grid.setContentsMargins(10, 6, 10, 6)
         cap = QLabel(title)
@@ -446,6 +473,9 @@ class ControlWindow(QWidget):
         keys.setObjectName('caption')
         keys.setWordWrap(True)
         root.addWidget(keys)
+        # Any extra height when the window is enlarged goes below the
+        # panels, not around the video pictures
+        root.addStretch(1)
 
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
@@ -456,11 +486,9 @@ class ControlWindow(QWidget):
         cap = QLabel(caption)
         cap.setObjectName('caption')
         box.addWidget(cap)
-        label = QLabel(empty)
+        label = VideoLabel(empty)
         label.setObjectName('video')
         label.setAlignment(Qt.AlignCenter)
-        label.setMinimumSize(240, 150)
-        label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         box.addWidget(label)
         layout.addLayout(box, 1)
         return label
@@ -614,8 +642,11 @@ def main(args=None):
     # Start at about two thirds of the screen; the window can be made
     # smaller (the videos shrink) or larger
     avail = app.primaryScreen().availableGeometry()
-    win.resize(min(1200, int(avail.width() * 0.66)),
-               min(720, int(avail.height() * 0.75)))
+    width = min(1200, int(avail.width() * 0.66))
+    height = win.layout().totalHeightForWidth(width)
+    if height <= 0:
+        height = win.sizeHint().height()
+    win.resize(width, min(height, int(avail.height() * 0.9)))
     win.show()
     win.setFocus()
     code = app.exec()
