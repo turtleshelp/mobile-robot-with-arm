@@ -26,6 +26,7 @@ Topics
 """
 
 import json
+import os
 import threading
 import time
 
@@ -37,7 +38,7 @@ from rclpy.node import Node
 
 from geometry_msgs.msg import PointStamped, Twist
 from sensor_msgs.msg import Image
-from std_msgs.msg import Bool, String
+from std_msgs.msg import Bool, Empty, Float32, String
 
 from mobile_robot_control import gestures as G
 
@@ -65,6 +66,9 @@ class GestureNode(Node):
         self.declare_parameter('preview_width', 480)
         self.declare_parameter('preview_rate', 15.0)
         self.declare_parameter('smoothing', 0.35)   # 0..1, higher = faster
+        # Calibration and sensitivity are kept here between runs
+        self.declare_parameter('settings_file',
+                               '/ws/.gesture_settings.json')
 
         self.device = self.get_parameter('device').value
         self.width = self.get_parameter('width').value
@@ -72,6 +76,15 @@ class GestureNode(Node):
         self.preview_width = self.get_parameter('preview_width').value
         self.preview_period = 1.0 / self.get_parameter('preview_rate').value
         self.alpha = self.get_parameter('smoothing').value
+        self.settings_file = self.get_parameter('settings_file').value
+        self.cfg = self._load_settings()
+        self.calib_until = None      # collecting calibration samples
+        self.calib_left, self.calib_right = [], []
+        self.calib_note = ''
+        self.create_subscription(Empty, '/gesture/calibrate',
+                                 self._calibrate_cb, 10)
+        self.create_subscription(Float32, '/gesture/sensitivity',
+                                 self._sensitivity_cb, 10)
 
         self.cmd_pub = self.create_publisher(
             Twist, '/teleop/gesture/cmd_vel', 10)
@@ -86,6 +99,67 @@ class GestureNode(Node):
         self.running = True
         self.thread = threading.Thread(target=self._loop, daemon=True)
         self.thread.start()
+
+    # -----------------------------------------
+    # Calibration and sensitivity
+    # -----------------------------------------
+
+    def _load_settings(self):
+        try:
+            with open(self.settings_file) as f:
+                cfg = G.Config.from_json(f.read())
+            self.get_logger().info(f'Gesture settings from '
+                                   f'{self.settings_file}')
+            return cfg
+        except (OSError, ValueError, KeyError):
+            return G.Config()
+
+    def _save_settings(self):
+        try:
+            tmp = self.settings_file + '.tmp'
+            with open(tmp, 'w') as f:
+                f.write(self.cfg.to_json())
+            os.replace(tmp, self.settings_file)
+        except OSError as e:
+            self.get_logger().warn(f'Could not save gesture settings: {e}')
+
+    def _calibrate_cb(self, _msg):
+        self.calib_left, self.calib_right = [], []
+        self.calib_until = time.monotonic() + 3.0
+        self.calib_note = 'hold both hands open, relaxed and still'
+        self.get_logger().info('Gesture calibration: collecting for 3 s')
+
+    def _sensitivity_cb(self, msg):
+        c = self.cfg
+        self.cfg = G.Config(c.drive_center, c.arm_center, c.hand_size,
+                            msg.data)
+        self._save_settings()
+
+    def _calibration_step(self, hands):
+        if self.calib_until is None:
+            return
+        for side, store in (('left', self.calib_left),
+                            ('right', self.calib_right)):
+            lm = hands.get(side)
+            if lm is not None and G.classify(lm) == G.OPEN:
+                store.append(lm)
+        if time.monotonic() < self.calib_until:
+            return
+        self.calib_until = None
+        if len(self.calib_left) < 10 and len(self.calib_right) < 10:
+            self.calib_note = ('calibration failed: no open hands seen; '
+                               'try again')
+            return
+        self.cfg = G.calibrate(
+            self.calib_left if len(self.calib_left) >= 10 else [],
+            self.calib_right if len(self.calib_right) >= 10 else [],
+            self.cfg.sensitivity)
+        self._save_settings()
+        parts = [name for name, l in (('left', self.calib_left),
+                                      ('right', self.calib_right))
+                 if len(l) >= 10]
+        self.calib_note = f'calibrated ({" and ".join(parts)} hand)'
+        self.get_logger().info(f'Gesture calibration: {self.cfg.to_json()}')
 
     # -----------------------------------------
 
@@ -144,7 +218,15 @@ class GestureNode(Node):
             rgb.flags.writeable = True
 
             hands_by_side = self._hands_by_side(result)
+            self._calibration_step(hands_by_side)
             state = self._act(hands_by_side)
+            if self.calib_until is not None:
+                left = max(0.0, self.calib_until - time.monotonic())
+                state['calib'] = f'calibrating, {left:.0f} s: ' \
+                    + self.calib_note
+            elif self.calib_note:
+                state['calib'] = self.calib_note
+            state['sensitivity'] = round(self.cfg.sensitivity, 2)
 
             now = time.monotonic()
             fps = 0.9 * fps + 0.1 / max(1e-3, now - last)
@@ -176,12 +258,15 @@ class GestureNode(Node):
     def _act(self, hands):
         state = {}
 
-        # Base: dead man, so no (open) left hand = stop
+        # Base: dead man, so no (open) left hand = stop. Nothing moves
+        # while calibrating.
+        calibrating = self.calib_until is not None
         left = hands.get('left')
         lin = ang = 0.0
         if left is not None:
             state['left'] = G.classify(left)
-            lin, ang = G.drive_command(left)
+            if not calibrating:
+                lin, ang = G.drive_command(left, self.cfg)
         else:
             state['left'] = 'none'
         cmd = Twist()
@@ -198,11 +283,11 @@ class GestureNode(Node):
             return state
         g = G.classify(right)
         state['right'] = g
-        if g not in (G.OPEN, G.PINCH):
+        if g not in (G.OPEN, G.PINCH) or calibrating:
             self.arm_smoothed = None
             return state
 
-        target = G.arm_target(right)
+        target = G.arm_target(right, self.cfg)
         if self.arm_smoothed is None:
             self.arm_smoothed = target
         else:
@@ -240,9 +325,9 @@ class GestureNode(Node):
             return int(p[0] * iw), int(p[1] * ih)
 
         cv2.line(img, (iw // 2, 0), (iw // 2, ih), GRAY, 1)
-        cx, cy = px(G.DRIVE_CENTER)
-        rx = int(G.DEAD_ZONE * G.DRIVE_RANGE[0] * iw)
-        ry = int(G.DEAD_ZONE * G.DRIVE_RANGE[1] * ih)
+        cx, cy = px(self.cfg.drive_center)
+        rx = int(G.DEAD_ZONE * self.cfg.drive_range[0] * iw)
+        ry = int(G.DEAD_ZONE * self.cfg.drive_range[1] * ih)
         cv2.ellipse(img, (cx, cy), (rx, ry), 0, 0, 360, GRAY, 1)
 
         for s, color in (('left', TEAL), ('right', PURPLE)):

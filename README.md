@@ -193,6 +193,7 @@ The GUI starts in **Stopped**. Its mode buttons choose who controls the robot:
 | Automatic | the pick-and-place mission (Nav2, docking, arm) |
 | Manual: gestures | your hands in front of the webcam |
 | Manual: keyboard | the keys below, while the GUI window has focus |
+| Assist | the robot, for a task asked for in manual control (see below) |
 | Stop (red button, or Esc) | nothing: the robot stands still |
 
 Leaving Automatic pauses the mission: its current motion is cancelled. Choosing Automatic again resumes it from the last safe step, using what happened in between: if the cube is in the gripper (also after a manual grasp), the robot carries it to the drop pedestal; otherwise it starts again from driving to the pickup pedestal.
@@ -201,11 +202,23 @@ Leaving Automatic pauses the mission: its current motion is cancelled. Choosing 
 
 **Keyboard.** `W`/`S` drive, `A`/`D` turn, `I`/`K` arm up/down, `J`/`L` swing the arm, `U`/`O` reach in/out, `Space` closes or opens the gripper, `H` moves the arm home, `Esc` stops.
 
+**Calibration and sensitivity.** *Calibrate hands* in the gesture guide: hold both hands open and relaxed where they are comfortable for 3 seconds; that becomes the centre for driving and for the arm, and the hand's distance from the camera the middle of the reach. The *Sensitivity* slider sets how far the hands must move. Both are kept in `.gesture_settings.json` in the workspace.
+
+**Assists.** In manual control the robot can do a task itself and then hand control back:
+
+- *Drive to goal*: click a goal on the map (drag from it to set the heading); the arm folds in and Nav2 drives there.
+- *Auto grab*: with the robot roughly in front of a pedestal (0.4 to 1 m), it checks with the LiDAR that it is a pedestal, aligns, finds the cube with the camera, docks and picks it up.
+- *Auto place*: the same, placing the cube on the pedestal in front.
+
+Choosing any mode or Stop cancels an assist.
+
+**Voice.** Offline speech recognition (Vosk, small English model; nothing leaves the computer) from the default microphone. "Stop" works on its own; everything else starts with "robot": *automatic*, *gestures*, *keyboard*, *home*, *grab* / *pick up*, *place* / *put down*, *go to pick up*, *go to drop*, *faster*, *slower*, *calibrate*. The GUI shows what was understood, and its *Voice* switch turns the microphone off.
+
 **Safety.** Exactly one source commands the wheels at a time (`control_mux`); manual commands are scaled by the speed slider (at most the robot's 0.22 m/s), acceleration-limited, and replaced by a stop if they stop arriving for 0.3 s. The arm follows its target at up to 0.10 m/s through the same inverse kinematics as the mission, stays inside a workspace it can reach, and stops at the last reachable point if asked to go further.
 
 | Package | Contents |
 |---|---|
-| `mobile_robot_control` | control mux, arm teleop, gesture node (MediaPipe Hands), control GUI (PySide6), shared arm kinematics |
+| `mobile_robot_control` | control mux, arm teleop, gesture node (MediaPipe Hands), voice node (Vosk), control GUI (PySide6) with map and assists, shared arm kinematics |
 
 Without `manual_control:=true` nothing changes: Nav2 drives the wheels directly and the mission runs once, as above.
 

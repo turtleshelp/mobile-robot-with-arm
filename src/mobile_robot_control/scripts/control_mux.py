@@ -7,6 +7,8 @@ Exactly one source drives the base, chosen by the control mode:
 
   stopped   nothing: the wheels get zero velocity (the default)
   auto      Nav2 and the mission node, on /cmd_vel (passed through)
+  assist    the same, for a short task the driver asked for (drive to
+            a point, grab or place); the mission hands control back
   gesture   the gesture node, on /teleop/gesture/cmd_vel
   keyboard  the GUI, on /teleop/keyboard/cmd_vel
 
@@ -30,7 +32,9 @@ from rclpy.qos import DurabilityPolicy, QoSProfile
 from geometry_msgs.msg import Twist
 from std_msgs.msg import Float32, String
 
-MODES = ('stopped', 'auto', 'gesture', 'keyboard')
+MODES = ('stopped', 'auto', 'assist', 'gesture', 'keyboard')
+# Modes in which the robot drives itself (Nav2 / mission on /cmd_vel)
+AUTONOMOUS = ('auto', 'assist')
 
 MAX_LINEAR_LIMIT = 0.22      # TurtleBot3 Waffle Pi top speed, m/s
 ANGULAR_PER_LINEAR = 0.8 / 0.15
@@ -131,7 +135,7 @@ class ControlMux(Node):
 
         out = Twist()
 
-        if self.mode == 'auto':
+        if self.mode in AUTONOMOUS:
             cmd = self._fresh('auto', self.auto_timeout)
             if cmd is not None:
                 out = cmd

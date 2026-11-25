@@ -64,11 +64,20 @@ ensure_container() {
     echo "No webcam at $cam: gesture control will not see your hands" >&2
   fi
 
+  # Microphone for voice commands, through the desktop's audio server
+  local audio_args=()
+  local pulse="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pulse/native"
+  if [ -S "$pulse" ]; then
+    audio_args=(-v "$pulse:/tmp/pulse.sock" -e PULSE_SERVER=unix:/tmp/pulse.sock)
+  else
+    echo "No audio server socket: voice commands will be off" >&2
+  fi
+
   docker run -d --name "$NAME" \
     --net=host --ipc=host \
     -e DISPLAY="${DISPLAY:-:0}" -e QT_X11_NO_MITSHM=1 \
     -v /tmp/.X11-unix:/tmp/.X11-unix:rw \
-    "${xauth_args[@]}" "${gpu_args[@]}" "${cam_args[@]}" \
+    "${xauth_args[@]}" "${gpu_args[@]}" "${cam_args[@]}" "${audio_args[@]}" \
     -v "$WS:/ws" \
     "$IMAGE" sleep infinity > /dev/null
 }

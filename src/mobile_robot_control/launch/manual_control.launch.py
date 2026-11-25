@@ -18,6 +18,7 @@ def generate_launch_description():
     camera = LaunchConfiguration('camera_device')
     control_gui = LaunchConfiguration('control_gui')
     mission = LaunchConfiguration('mission')
+    voice = LaunchConfiguration('voice')
 
     return LaunchDescription([
 
@@ -30,6 +31,10 @@ def generate_launch_description():
         DeclareLaunchArgument(
             'control_gui', default_value='true',
             description='Open the control GUI'),
+        DeclareLaunchArgument(
+            'voice', default_value='true',
+            description='Offline voice commands from the default '
+                        'microphone (needs the desktop audio server)'),
         DeclareLaunchArgument(
             'mission', default_value='true',
             description='Run the pick-and-place mission in interactive '
@@ -66,6 +71,14 @@ def generate_launch_description():
             # Closing the control window ends the whole session
             on_exit=Shutdown(),
             condition=IfCondition(control_gui),
+        ),
+
+        Node(
+            package='mobile_robot_control',
+            executable='voice_node.py',
+            name='voice_node',
+            output='screen',
+            condition=IfCondition(voice),
         ),
 
         Node(

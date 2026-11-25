@@ -87,3 +87,43 @@ def test_arm_targets_are_reachable():
             for s in (0.05, 0.13, 0.3):
                 q, _ = K.ik_any_pitch(*G.arm_target(make_hand(x, y, s)))
                 assert q is not None
+
+
+def test_default_config_matches_constants():
+    c = G.Config()
+    assert c.drive_range == G.DRIVE_RANGE
+    assert all(math.isclose(a, b) for a, b in zip(c.arm_x, G.ARM_X))
+    assert all(math.isclose(a, b) for a, b in zip(c.arm_y, G.ARM_Y))
+
+
+def test_sensitivity_needs_less_movement():
+    cx, cy = G.DRIVE_CENTER
+    hand = make_hand(cx, cy - 0.08)
+    slow = G.drive_command(hand, G.Config(sensitivity=1.0))[0]
+    fast = G.drive_command(hand, G.Config(sensitivity=2.0))[0]
+    assert fast > slow > 0
+
+
+def test_calibration_recentres_the_joystick():
+    # User rests the left hand low and to the left
+    rest = [make_hand(0.15, 0.70) for _ in range(5)]
+    cfg = G.calibrate(rest, [])
+    assert G.drive_command(make_hand(0.15, 0.70), cfg) == (0.0, 0.0)
+    assert G.drive_command(make_hand(0.15, 0.50), cfg)[0] > 0.3
+    # Without calibration the same resting hand would drive backwards
+    assert G.drive_command(make_hand(0.15, 0.70))[0] < 0
+
+
+def test_calibration_sets_mid_reach_at_resting_distance():
+    rest = [make_hand(0.75, 0.5, size=0.20) for _ in range(5)]
+    cfg = G.calibrate([], rest)
+    reach = K.xyz_to_polar(*G.arm_target(make_hand(0.75, 0.5, size=0.20),
+                                         cfg))[1]
+    assert math.isclose(reach, (K.REACH_MIN + K.REACH_MAX) / 2, abs_tol=1e-6)
+
+
+def test_config_json_round_trip():
+    c = G.Config((0.2, 0.6), (0.7, 0.4), 0.15, 1.5)
+    d = G.Config.from_json(c.to_json())
+    assert d.drive_center == (0.2, 0.6) and d.arm_center == (0.7, 0.4)
+    assert d.hand_size == 0.15 and d.sensitivity == 1.5

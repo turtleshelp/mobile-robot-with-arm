@@ -271,7 +271,10 @@ class MobileManipulationMission(Node):
         self.wait_for_auto = self.get_parameter('wait_for_auto').value
 
         self.control_mode = None
+        self.active_mode = 'auto'    # the mode the running step needs
         self.phase_running = False
+        self.assist_request = None
+        self.assist_note = ''
         self._active_goal = None
         self.held = False
         self.delivered = False
@@ -285,6 +288,12 @@ class MobileManipulationMission(Node):
                                      self._mode_cb, latched())
             self.create_subscription(Bool, '/grasp/held',
                                      self._held_cb, latched())
+            # Assists: short tasks the robot does for the manual driver
+            # (drive to a point, grab / place at the pedestal in front)
+            self.create_subscription(String, '/assist/request',
+                                     self._assist_cb, 10)
+            self.mode_request_pub = self.create_publisher(
+                String, '/control_mode/request', 10)
 
     # =========================================
     # Wait for all required action servers
@@ -633,7 +642,6 @@ class MobileManipulationMission(Node):
 
         self.get_logger().info('Cube released.')
         self._set_held(False)
-        self.delivered = True
 
         if not self.arm_line(place, retreat, 'RETREAT'):
             return False
@@ -922,7 +930,8 @@ class MobileManipulationMission(Node):
             )
         return ok
 
-    def correct_lateral_offset(self, name, tolerance=0.015):
+    def correct_lateral_offset(self, name, tolerance=0.015,
+                               check_localization=True):
 
         for attempt in range(3):
 
@@ -935,7 +944,7 @@ class MobileManipulationMission(Node):
                 )
                 return False
 
-            if attempt == 0:
+            if attempt == 0 and check_localization:
                 m = self.check_pedestal_with_retries(name, m)
                 if m is None:
                     return False
@@ -1034,7 +1043,8 @@ class MobileManipulationMission(Node):
             self.get_logger().error(f'Cube transform failed: {error}')
             return None
 
-    def dock_to_table(self, name, timeout=60.0, at_staging=None):
+    def dock_to_table(self, name, timeout=60.0, at_staging=None,
+                      check_localization=True):
 
         self.get_logger().info(
             f'Docking to {name} '
@@ -1052,7 +1062,8 @@ class MobileManipulationMission(Node):
         # Nav2 may still be slowing down; measure only once still
         self.wait_until_still()
 
-        if not self.correct_lateral_offset(name):
+        if not self.correct_lateral_offset(
+                name, check_localization=check_localization):
             return False
 
         # Something to do while still 0.7 m away, facing the
@@ -1514,7 +1525,7 @@ class MobileManipulationMission(Node):
 
     def _mode_cb(self, msg):
         self.control_mode = msg.data
-        if self.phase_running and msg.data != 'auto':
+        if self.phase_running and msg.data != self.active_mode:
             # Leave whatever we are waiting on: stop the current motion
             # and unwind to run_interactive (the exception propagates
             # out of the rclpy spin call the mission is blocked in).
@@ -1536,9 +1547,13 @@ class MobileManipulationMission(Node):
         self.state_pub.publish(String(data=text))
         self.get_logger().info(f'Mission state: {text}')
 
-    def _wait_for_auto(self):
+    def _wait_for_auto(self, status):
+        """Idle until Automatic is chosen; run assists meanwhile."""
         while rclpy.ok() and self.control_mode != 'auto':
             rclpy.spin_once(self, timeout_sec=0.2)
+            if self.assist_request is not None:
+                # The assist's result stays as the state the driver sees
+                self._run_assist()
 
     def _phases(self):
         return [
@@ -1558,7 +1573,7 @@ class MobileManipulationMission(Node):
                 self.station_b['x'], self.station_b['y'],
                 self.station_b['yaw'])),
             ('dock at drop', lambda: self.dock_to_table('DROP PEDESTAL')),
-            ('place', self.place_cube),
+            ('place', self._place_and_deliver),
             ('home', lambda: self.arm_joint_move(self.arm_home, 'HOME')),
             ('back up', self.back_up),
         ]
@@ -1588,6 +1603,142 @@ class MobileManipulationMission(Node):
             return self.move_gripper(self.gripper_open, 'OPEN')
         return True
 
+    def _place_and_deliver(self):
+        if not self.place_cube():
+            return False
+        self.delivered = True
+        return True
+
+    # =========================================
+    # Assists for manual control
+    # =========================================
+
+    def _assist_cb(self, msg):
+        import json
+        try:
+            req = json.loads(msg.data)
+        except ValueError:
+            self.get_logger().warn(f'Bad assist request: {msg.data}')
+            return
+        if self.phase_running:
+            self._publish_state('busy: assist ignored')
+            return
+        self.assist_request = req
+
+    def approach_pedestal(self, name):
+        """From roughly in front of a pedestal (where the driver left the
+        robot), face it squarely at the staging distance, so the normal
+        docking (and the camera) work from there."""
+
+        self.wait_until_still()
+        m = self._measure_settled()
+        if m is None:
+            self.assist_note = ('no pedestal in front; drive the robot '
+                                '0.4-1 m in front of one first')
+            return False
+        dist, yaw_err, _lat, _n, width = m
+        if abs(width - self.pedestal_width) > 0.09:
+            self.assist_note = (f'what is in front is {width:.2f} m wide, '
+                                f'not a pedestal')
+            return False
+        if abs(yaw_err) > math.radians(3) and not self.rotate_by(yaw_err):
+            return False
+        move = dist - self.staging_distance
+        if abs(move) > 0.03 and not self.drive_straight(move):
+            return False
+        return True
+
+    def assist_grab(self):
+        if self.held:
+            self.assist_note = 'already holding the cube'
+            return True
+        return (
+            self.arm_joint_move(self.arm_home, 'ASSIST / HOME')
+            and self.move_gripper(self.gripper_open, 'OPEN')
+            and self.approach_pedestal('grab')
+            and self.dock_to_table('PEDESTAL IN FRONT',
+                                   at_staging=self.locate_cube,
+                                   check_localization=False)
+            and self.pick_cube()
+            and self.arm_joint_move(self.arm_home, 'CARRY / HOME')
+            and self.back_up()
+        )
+
+    def assist_place(self):
+        if not self.held:
+            self.assist_note = 'no cube in the gripper'
+            return False
+        return (
+            self.arm_joint_move(self.arm_home, 'ASSIST / HOME')
+            and self.approach_pedestal('place')
+            and self.dock_to_table('PEDESTAL IN FRONT',
+                                   check_localization=False)
+            and self.place_cube()
+            and self.arm_joint_move(self.arm_home, 'HOME')
+            and self.back_up()
+        )
+
+    def assist_goto(self, x, y, yaw):
+        # Fold the arm in before driving (it may be out after manual
+        # control); keep the gripper as it is
+        return (
+            self.arm_joint_move(self.arm_home, 'ASSIST / HOME')
+            and self.navigate_to(x, y, yaw)
+        )
+
+    def _run_assist(self):
+        """Run one assist in the 'assist' control mode, then hand control
+        back to the mode the driver came from. Choosing any other mode
+        (or Stop) cancels it."""
+
+        req, self.assist_request = self.assist_request, None
+        task = req.get('task')
+        back = req.get('return_mode', 'stopped')
+        tasks = {
+            'grab': ('grabbing the cube', self.assist_grab),
+            'place': ('placing the cube', self.assist_place),
+            'goto': ('driving to the goal', lambda: self.assist_goto(
+                float(req['x']), float(req['y']),
+                float(req.get('yaw', 0.0)))),
+        }
+        if task not in tasks:
+            self._publish_state(f'unknown assist "{task}"')
+            return
+        label, run = tasks[task]
+        self.assist_note = ''
+
+        # Take control: the mux passes our /cmd_vel only in 'assist'
+        self.mode_request_pub.publish(String(data='assist'))
+        end = self.get_clock().now().nanoseconds + 3e9
+        while self.control_mode != 'assist':
+            rclpy.spin_once(self, timeout_sec=0.1)
+            if self.get_clock().now().nanoseconds > end:
+                self._publish_state('assist: control mux did not switch')
+                return
+
+        self.active_mode = 'assist'
+        ok = False
+        try:
+            self.phase_running = True
+            self._publish_state(f'assist: {label}')
+            ok = run()
+            self.phase_running = False
+        except MissionPaused:
+            self._publish_state(f'assist cancelled ({label})')
+            self.active_mode = 'auto'
+            return
+        except (KeyError, ValueError) as e:
+            self.phase_running = False
+            self.get_logger().error(f'Bad assist request: {e}')
+        finally:
+            self.active_mode = 'auto'
+        self._stop()
+
+        note = f' ({self.assist_note})' if self.assist_note else ''
+        self._publish_state(f'assist done: {label}{note}' if ok
+                            else f'assist failed: {label}{note}')
+        self.mode_request_pub.publish(String(data=back))
+
     def run_interactive(self):
 
         self.get_logger().info(
@@ -1607,7 +1758,7 @@ class MobileManipulationMission(Node):
 
             if self.control_mode != 'auto':
                 self._publish_state(status)
-                self._wait_for_auto()
+                self._wait_for_auto(status)
 
             try:
                 self.phase_running = True
@@ -1630,9 +1781,10 @@ class MobileManipulationMission(Node):
                 self.get_logger().info('MISSION COMPLETE')
                 self._publish_state('complete')
                 status = 'complete'
-                # Done: stay up so the state stays visible
+                # Done: stay up (state visible, assists still work)
                 while rclpy.ok():
-                    rclpy.spin_once(self, timeout_sec=0.5)
+                    self.control_mode = None
+                    self._wait_for_auto('complete')
 
             except MissionPaused as e:
                 interrupted = True

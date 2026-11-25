@@ -30,9 +30,17 @@ RUN apt-get update \
 # PySide6 GUI. numpy stays below 2 for ROS Humble's compiled modules.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       python3-pip libxcb-cursor0 libxkbcommon-x11-0 v4l-utils \
+      pulseaudio-utils curl unzip \
     && rm -rf /var/lib/apt/lists/* \
     && pip3 install --no-cache-dir "numpy<2" "mediapipe==0.10.14" \
-         "PySide6==6.7.3"
+         "PySide6==6.7.3" "vosk==0.3.45"
+
+# Offline speech model for voice commands (small English, ~40 MB)
+RUN curl -fsSL -o /tmp/vosk.zip \
+      https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip \
+    && unzip -q /tmp/vosk.zip -d /opt \
+    && mv /opt/vosk-model-small-en-us-0.15 /opt/vosk-model \
+    && rm /tmp/vosk.zip
 
 # A user matching the host user, so files written to the mounted
 # workspace (build/, install/, log/) belong to you, not root.

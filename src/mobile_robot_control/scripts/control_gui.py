@@ -15,6 +15,7 @@ import json
 import math
 import sys
 import threading
+import time
 
 import numpy as np
 
@@ -24,13 +25,16 @@ from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 
 from geometry_msgs.msg import PointStamped, Twist
+from nav_msgs.msg import OccupancyGrid
+from rclpy.time import Time
+from tf2_ros import Buffer, TransformException, TransformListener
 from sensor_msgs.msg import Image, JointState
 from std_msgs.msg import Bool, Empty, Float32, String
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
-    QApplication, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton,
+    QApplication, QCheckBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QPushButton,
     QSizePolicy, QSlider, QVBoxLayout, QWidget,
 )
 
@@ -43,6 +47,7 @@ MODE_TEXT = {
     'auto': 'Automatic',
     'gesture': 'Manual: gestures',
     'keyboard': 'Manual: keyboard',
+    'assist': 'Assist: the robot is working',
 }
 
 STYLE = """
@@ -94,6 +99,22 @@ class GuiNode(Node):
         self.gripper_pub = self.create_publisher(
             Bool, '/teleop/keyboard/gripper', 10)
         self.home_pub = self.create_publisher(Empty, '/teleop/arm_home', 10)
+        self.assist_pub = self.create_publisher(String, '/assist/request', 10)
+        self.calib_pub = self.create_publisher(Empty, '/gesture/calibrate', 10)
+        self.voice_pub = self.create_publisher(Bool, '/voice/enable',
+                                               latched())
+        self.voice = {}
+        self.create_subscription(String, '/voice/state', self._voice_cb,
+                                 latched())
+        self.sens_pub = self.create_publisher(Float32, '/gesture/sensitivity',
+                                              10)
+
+        self.map_msg = None
+        self.create_subscription(OccupancyGrid, '/map',
+                                 lambda m: self._set('map_msg', m),
+                                 latched())
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
 
         self.create_subscription(String, '/control_mode',
                                  lambda m: self._set('mode', m.data),
@@ -123,6 +144,12 @@ class GuiNode(Node):
         with self.lock:
             setattr(self, name, value)
 
+    def _voice_cb(self, msg):
+        try:
+            self._set('voice', json.loads(msg.data))
+        except ValueError:
+            pass
+
     def _gesture_cb(self, msg):
         try:
             self._set('gesture', json.loads(msg.data))
@@ -140,6 +167,18 @@ class GuiNode(Node):
     def _wheel_cb(self, msg):
         self._set('wheels', (msg.linear.x, msg.angular.z))
 
+    def robot_pose(self):
+        """(x, y, yaw) of the robot in the map, or None."""
+        try:
+            t = self.tf_buffer.lookup_transform('map', 'base_footprint',
+                                                Time())
+        except TransformException:
+            return None
+        q = t.transform.rotation
+        yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y),
+                         1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+        return t.transform.translation.x, t.transform.translation.y, yaw
+
     def snapshot(self):
         with self.lock:
             return dict(
@@ -147,7 +186,8 @@ class GuiNode(Node):
                 gesture=dict(self.gesture), joints=self.joints,
                 gripper=self.gripper, wheels=self.wheels,
                 mission=self.mission, held=self.held,
-                max_speed=self.max_speed)
+                max_speed=self.max_speed, map_msg=self.map_msg,
+                voice=dict(self.voice))
 
 
 def to_pixmap(msg, width, height):
@@ -165,6 +205,122 @@ def to_pixmap(msg, width, height):
                  QImage.Format_RGB888).copy()
     return QPixmap.fromImage(img).scaled(
         width, height, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+
+
+class MapView(QWidget):
+    """Top-down map with the robot. Click to choose a goal, drag from
+    it to set the heading; the robot drives there with 'Drive to goal'."""
+
+    ASPECT = 3.0 / 4.0
+
+    def __init__(self):
+        super().__init__()
+        policy = QSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        policy.setHeightForWidth(True)
+        self.setSizePolicy(policy)
+        self.setMinimumWidth(240)
+        self.setCursor(Qt.CrossCursor)
+        self.grid = None             # (QImage, resolution, ox, oy, w, h)
+        self.robot = None            # (x, y, yaw) in map
+        self.goal = None             # (x, y, yaw) in map
+        self._press = None
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, width):
+        return int(round(width * self.ASPECT))
+
+    def sizeHint(self):
+        return QSize(320, self.heightForWidth(320))
+
+    def set_map(self, msg):
+        w, h = msg.info.width, msg.info.height
+        data = np.array(msg.data, dtype=np.int16).reshape(h, w)
+        img = np.full((h, w), 205, np.uint8)            # unknown
+        img[data == 0] = 250                             # free
+        img[data > 50] = 60                              # occupied
+        img = np.ascontiguousarray(np.flipud(img))       # y up
+        q = QImage(img.data, w, h, w, QImage.Format_Grayscale8).copy()
+        o = msg.info.origin.position
+        self.grid = (q, msg.info.resolution, o.x, o.y, w, h)
+        self.update()
+
+    def _frame(self):
+        """Scale and offset that fit the map into the widget."""
+        _q, res, ox, oy, w, h = self.grid
+        s = min(self.width() / w, self.height() / h)
+        dx = (self.width() - w * s) / 2.0
+        dy = (self.height() - h * s) / 2.0
+        return s, dx, dy
+
+    def to_px(self, x, y):
+        _q, res, ox, oy, w, h = self.grid
+        s, dx, dy = self._frame()
+        return QPointF(dx + (x - ox) / res * s,
+                       dy + (h - (y - oy) / res) * s)
+
+    def to_map(self, pt):
+        _q, res, ox, oy, w, h = self.grid
+        s, dx, dy = self._frame()
+        return (ox + (pt.x() - dx) / s * res,
+                oy + (h - (pt.y() - dy) / s) * res)
+
+    def mousePressEvent(self, event):
+        if self.grid is None or event.button() != Qt.LeftButton:
+            return
+        x, y = self.to_map(event.position())
+        yaw = self.goal[2] if self.goal else (self.robot[2]
+                                              if self.robot else 0.0)
+        self._press = (x, y)
+        self.goal = (x, y, yaw)
+        self.update()
+
+    def mouseMoveEvent(self, event):
+        if self._press is None:
+            return
+        x, y = self.to_map(event.position())
+        px, py = self._press
+        if math.hypot(x - px, y - py) > 0.05:
+            self.goal = (px, py, math.atan2(y - py, x - px))
+            self.update()
+
+    def mouseReleaseEvent(self, _event):
+        self._press = None
+
+    def _pose_marker(self, p, pose, color, size):
+        x, y, yaw = pose
+        c = self.to_px(x, y)
+        _q, res, *_ = self.grid
+        r = size
+        pts = [QPointF(c.x() + r * math.cos(-yaw + a),
+                       c.y() + r * math.sin(-yaw + a))
+               for a in (0.0, 2.5, -2.5)]
+        p.setPen(QPen(QColor('#2c2c2a'), 1.2))
+        p.setBrush(QColor(color))
+        p.drawPolygon(pts)
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        p.fillRect(self.rect(), QColor('#2c2c2a'))
+        if self.grid is None:
+            p.setPen(QColor('#b4b2a9'))
+            p.drawText(self.rect(), Qt.AlignCenter, 'Waiting for the map')
+            p.end()
+            return
+        q, res, ox, oy, w, h = self.grid
+        s, dx, dy = self._frame()
+        p.drawImage(QRectF(dx, dy, w * s, h * s), q)
+        if self.goal is not None:
+            c = self.to_px(self.goal[0], self.goal[1])
+            p.setPen(QPen(QColor('#d85a30'), 2))
+            p.setBrush(Qt.NoBrush)
+            p.drawEllipse(c, 7, 7)
+            self._pose_marker(p, self.goal, '#f0997b', 9)
+        if self.robot is not None:
+            self._pose_marker(p, self.robot, '#1d9e75', 11)
+        p.end()
 
 
 class VideoLabel(QLabel):
@@ -357,10 +513,11 @@ class HandIcon(QWidget):
 class GestureGuide(QFrame):
     """Illustrated gesture guide; highlights what the camera sees now."""
 
-    def __init__(self):
+    def __init__(self, on_calibrate=None, on_sensitivity=None):
         super().__init__()
         self.setObjectName('guide')
         self.setStyleSheet(GUIDE_STYLE)
+        self._sens_seen = None
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Minimum)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(10, 8, 10, 8)
@@ -372,7 +529,29 @@ class GestureGuide(QFrame):
         head.addWidget(title)
         self.live = QLabel('Choose "Manual: gestures" to use them.')
         self.live.setObjectName('live')
+        self.live.setWordWrap(True)
         head.addWidget(self.live, 1)
+        calib = QPushButton('Calibrate hands')
+        calib.setFocusPolicy(Qt.NoFocus)
+        calib.setToolTip('Hold both hands open, relaxed, where they are '
+                         'comfortable, for 3 seconds. That becomes the '
+                         'centre for driving and for the arm.')
+        if on_calibrate:
+            calib.clicked.connect(on_calibrate)
+        head.addWidget(calib)
+        sens_label = QLabel('Sensitivity')
+        sens_label.setObjectName('gsub')
+        head.addWidget(sens_label)
+        self.sens = QSlider(Qt.Horizontal)
+        self.sens.setRange(5, 25)           # x0.1
+        self.sens.setValue(10)
+        self.sens.setFixedWidth(90)
+        self.sens.setFocusPolicy(Qt.NoFocus)
+        self.sens.setToolTip('Higher: smaller hand movements are enough')
+        if on_sensitivity:
+            self.sens.valueChanged.connect(
+                lambda v: on_sensitivity(v / 10.0))
+        head.addWidget(self.sens)
         lay.addLayout(head)
 
         self.rows = {}
@@ -436,6 +615,17 @@ class GestureGuide(QFrame):
 
     def update_live(self, mode, gs):
         on = {}
+        sens = gs.get('sensitivity')
+        if sens is not None and sens != self._sens_seen \
+                and not self.sens.isSliderDown():
+            self._sens_seen = sens
+            self.sens.blockSignals(True)
+            self.sens.setValue(int(round(sens * 10)))
+            self.sens.blockSignals(False)
+        if gs.get('calib', '').startswith('calibrating'):
+            self.live.setText(gs['calib'].capitalize() + '.')
+            self._highlight(on)
+            return
         if mode != 'gesture':
             self.live.setText('Choose "Manual: gestures" to use these. '
                               'The webcam view shows what it sees anyway.')
@@ -473,8 +663,10 @@ class GestureGuide(QFrame):
         else:
             def word(g):
                 return {'none': 'not in view', 'other': 'unclear'}.get(g, g)
+            note = gs.get('calib', '')
             self.live.setText(f'Now seeing: left hand {word(left)}, '
-                              f'right hand {word(right)}.')
+                              f'right hand {word(right)}.'
+                              + (f' ({note})' if note else ''))
 
 
 class ControlWindow(QWidget):
@@ -486,6 +678,7 @@ class ControlWindow(QWidget):
         self.kb_target = None        # keyboard arm target (yaw, reach, z)
         self.kb_gripper = False
         self.last_mode = None
+        self._map_seen = None
 
         self.setWindowTitle('Mobile robot control')
         self.setStyleSheet(STYLE)
@@ -507,6 +700,19 @@ class ControlWindow(QWidget):
         title.setFont(f)
         head.addWidget(title)
         head.addStretch()
+        self.heard = QLabel('')
+        self.heard.setObjectName('caption')
+        head.addWidget(self.heard)
+        self.voice_box = QCheckBox('Voice')
+        self.voice_box.setChecked(True)
+        self.voice_box.setFocusPolicy(Qt.NoFocus)
+        self.voice_box.setToolTip(
+            'Offline voice commands: say "stop", or "robot" + automatic, '
+            'gestures, keyboard, home, grab, place, go to pick up, go to '
+            'drop, faster, slower, calibrate')
+        self.voice_box.toggled.connect(
+            lambda on: self.node.voice_pub.publish(Bool(data=on)))
+        head.addWidget(self.voice_box)
         self.status = QLabel('Waiting for the robot...')
         head.addWidget(self.status)
         root.addLayout(head)
@@ -535,6 +741,13 @@ class ControlWindow(QWidget):
                                   'No webcam image')
         self.camera = self._video(videos, 'Robot camera',
                                   'No camera image')
+        box = QVBoxLayout()
+        cap = QLabel('Map: click a goal, drag for the heading')
+        cap.setObjectName('caption')
+        box.addWidget(cap)
+        self.map = MapView()
+        box.addWidget(self.map)
+        videos.addLayout(box, 1)
         root.addLayout(videos)
 
         # Status panes
@@ -551,6 +764,10 @@ class ControlWindow(QWidget):
         self.speed_label.setObjectName('caption')
         self.base.grid.addWidget(self.speed_label, 3, 0, 1, 2)
         self.base.grid.addWidget(self.speed, 4, 0, 1, 2)
+        goto = QPushButton('Drive to goal')
+        goto.setFocusPolicy(Qt.NoFocus)
+        goto.clicked.connect(self.drive_to_goal)
+        self.base.grid.addWidget(goto, 5, 0, 1, 2)
         panes.addWidget(self.base, 1)
 
         self.arm = Pane('Arm')
@@ -561,6 +778,14 @@ class ControlWindow(QWidget):
         home.setFocusPolicy(Qt.NoFocus)
         home.clicked.connect(self.arm_home)
         self.arm.grid.addWidget(home, 4, 0, 1, 2)
+        grab = QPushButton('Auto grab')
+        grab.setFocusPolicy(Qt.NoFocus)
+        grab.clicked.connect(lambda: self.assist({'task': 'grab'}))
+        place = QPushButton('Auto place')
+        place.setFocusPolicy(Qt.NoFocus)
+        place.clicked.connect(lambda: self.assist({'task': 'place'}))
+        self.arm.grid.addWidget(grab, 5, 0)
+        self.arm.grid.addWidget(place, 5, 1)
         panes.addWidget(self.arm, 1)
 
         self.mission = Pane('Mission')
@@ -579,7 +804,10 @@ class ControlWindow(QWidget):
         keys.setObjectName('caption')
         keys.setWordWrap(True)
         root.addWidget(keys)
-        self.guide = GestureGuide()
+        self.guide = GestureGuide(
+            on_calibrate=lambda: self.node.calib_pub.publish(Empty()),
+            on_sensitivity=lambda v: self.node.sens_pub.publish(
+                Float32(data=v)))
         root.addWidget(self.guide)
         # Any extra height when the window is enlarged goes to the
         # bottom, not around the video pictures
@@ -613,6 +841,22 @@ class ControlWindow(QWidget):
         v = value / 100.0
         self.speed_label.setText(f'Max speed {v:.2f} m/s')
         self.node.speed_pub.publish(Float32(data=v))
+
+    def assist(self, req):
+        """Ask the robot to do a task itself; it returns control to the
+        current manual mode afterwards."""
+        mode = self.node.snapshot()['mode']
+        req['return_mode'] = mode if mode in ('gesture', 'keyboard') \
+            else 'stopped'
+        self.node.assist_pub.publish(String(data=json.dumps(req)))
+        self.setFocus()
+
+    def drive_to_goal(self):
+        if self.map.goal is None:
+            self.mission.set('state', 'click a goal on the map first')
+            return
+        x, y, yaw = self.map.goal
+        self.assist({'task': 'goto', 'x': x, 'y': y, 'yaw': yaw})
 
     def arm_home(self):
         self.node.home_pub.publish(Empty())
@@ -727,6 +971,23 @@ class ControlWindow(QWidget):
         self.arm.set('held', 'in gripper' if snap['held'] else 'not held')
 
         self.mission.set('state', snap['mission'])
+        v = snap.get('voice') or {}
+        mic = v.get('mic', '')
+        if mic and mic != 'listening':
+            self.heard.setText(f'Voice: {mic[:40]}')
+        elif v.get('heard') and time.time() - v.get('time', 0) < 8:
+            self.heard.setText(f'Heard "{v["heard"]}" \u2192 {v["did"]}')
+        else:
+            self.heard.setText('Voice: listening' if mic == 'listening'
+                               and self.voice_box.isChecked() else '')
+        if snap.get('map_msg') is not None and \
+                snap['map_msg'] is not self._map_seen:
+            self._map_seen = snap['map_msg']
+            self.map.set_map(snap['map_msg'])
+        pose = self.node.robot_pose()
+        if pose != self.map.robot:
+            self.map.robot = pose
+            self.map.update()
         gs = snap['gesture']
         self.guide.update_live(mode, gs)
         if gs.get('camera') not in (None, 'ok'):

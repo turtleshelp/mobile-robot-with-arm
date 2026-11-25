@@ -24,6 +24,7 @@ install(
     scripts/arm_teleop.py
     scripts/gesture_node.py
     scripts/control_gui.py
+    scripts/voice_node.py
   DESTINATION lib/${PROJECT_NAME}
 )
 

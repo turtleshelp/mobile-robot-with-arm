@@ -4,6 +4,7 @@
 window talks to a stub node that records what it would publish."""
 
 import importlib.util
+import json
 import math
 import os
 import pathlib
@@ -37,12 +38,18 @@ class Recorder:
 class StubNode:
     def __init__(self):
         for name in ('mode_pub', 'speed_pub', 'cmd_pub', 'target_pub',
-                     'gripper_pub', 'home_pub'):
+                     'gripper_pub', 'home_pub', 'assist_pub', 'calib_pub',
+                     'sens_pub', 'voice_pub'):
             setattr(self, name, Recorder())
         self.state = dict(
             mode='keyboard', webcam=None, camera=None, gesture={},
             joints=list(K.HOME), gripper=0.019, wheels=(0.0, 0.0),
-            mission='ready', held=False, max_speed=0.15)
+            mission='ready', held=False, max_speed=0.15, map_msg=None,
+            voice={})
+        self.pose = (0.0, 0.0, 0.0)
+
+    def robot_pose(self):
+        return self.pose
 
     def snapshot(self):
         return dict(self.state)
@@ -147,3 +154,96 @@ def test_no_keyboard_commands_outside_keyboard_mode(win):
     press(w, Qt.Key_W)
     w.tick()
     assert len(node.cmd_pub.msgs) == n
+
+
+def make_map():
+    from nav_msgs.msg import OccupancyGrid
+    m = OccupancyGrid()
+    m.info.width, m.info.height, m.info.resolution = 120, 100, 0.05
+    m.info.origin.position.x, m.info.origin.position.y = -2.98, -2.49
+    data = [0] * (120 * 100)
+    for i in range(120):                      # walls top and bottom
+        data[i] = data[99 * 120 + i] = 100
+    m.data = data
+    return m
+
+
+def test_assist_buttons_send_requests_with_return_mode(win):
+    w, node = win
+    node.state['mode'] = 'gesture'
+    w.assist({'task': 'grab'})
+    req = json.loads(node.assist_pub.msgs[-1].data)
+    assert req == {'task': 'grab', 'return_mode': 'gesture'}
+    node.state['mode'] = 'auto'
+    w.assist({'task': 'place'})
+    assert json.loads(node.assist_pub.msgs[-1].data)['return_mode'] == \
+        'stopped'
+
+
+def test_map_click_and_drag_sets_goal(win):
+    w, node = win
+    node.state['map_msg'] = make_map()
+    w.tick()
+    m = w.map
+    assert m.grid is not None
+    # Pixel <-> map round trip
+    p = m.to_px(1.0, -0.5)
+    x, y = m.to_map(p)
+    assert abs(x - 1.0) < 1e-6 and abs(y + 0.5) < 1e-6
+    # Click at (1, -0.5), drag towards +y: heading pi/2
+    start = m.to_px(1.0, -0.5)
+    end = m.to_px(1.0, 0.5)
+    QtTest.QTest.mousePress(m, Qt.LeftButton, Qt.NoModifier,
+                            start.toPoint())
+    QtTest.QTest.mouseMove(m, end.toPoint())
+    QtTest.QTest.mouseRelease(m, Qt.LeftButton, Qt.NoModifier,
+                              end.toPoint())
+    gx, gy, gyaw = m.goal
+    assert abs(gx - 1.0) < 0.05 and abs(gy + 0.5) < 0.05
+    assert abs(gyaw - math.pi / 2) < 0.1
+
+    node.state['mode'] = 'keyboard'
+    w.drive_to_goal()
+    req = json.loads(node.assist_pub.msgs[-1].data)
+    assert req['task'] == 'goto' and req['return_mode'] == 'keyboard'
+    assert abs(req['x'] - gx) < 1e-9 and abs(req['yaw'] - gyaw) < 1e-9
+
+
+def test_drive_to_goal_without_goal_does_nothing(win):
+    w, node = win
+    w.map.goal = None
+    w.drive_to_goal()
+    assert node.assist_pub.msgs == []
+
+
+def test_calibrate_button_and_sensitivity_slider(win):
+    w, node = win
+    btn = [b for b in w.guide.findChildren(QtWidgets.QPushButton)
+           if b.text() == 'Calibrate hands'][0]
+    btn.click()
+    assert len(node.calib_pub.msgs) == 1
+    w.guide.sens.setValue(18)
+    assert abs(node.sens_pub.msgs[-1].data - 1.8) < 1e-6
+
+
+def test_guide_shows_calibration_progress(win):
+    w, _node = win
+    w.guide.update_live('gesture', {'calib': 'calibrating, 2 s: hold both '
+                                    'hands open, relaxed and still',
+                                    'sensitivity': 1.4})
+    assert w.guide.live.text().startswith('Calibrating, 2 s')
+    assert w.guide.sens.value() == 14
+
+
+def test_voice_switch_and_heard_command(win):
+    import time
+    w, node = win
+    w.voice_box.setChecked(False)
+    assert node.voice_pub.msgs[-1].data is False
+    node.state['voice'] = {'mic': 'listening', 'heard': 'robot grab',
+                           'did': 'Auto grab', 'time': time.time()}
+    w.tick()
+    assert 'robot grab' in w.heard.text() and 'Auto grab' in w.heard.text()
+    node.state['voice'] = {'mic': 'microphone not available'}
+    w.tick()
+    assert 'not available' in w.heard.text()
