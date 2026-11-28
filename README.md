@@ -214,7 +214,7 @@ Choosing any mode or Stop cancels an assist.
 
 **Voice.** Offline speech recognition (Vosk, small English model; nothing leaves the computer) from the default microphone. "Stop" works on its own; everything else starts with "robot": *automatic*, *gestures*, *keyboard*, *home*, *grab* / *pick up*, *place* / *put down*, *go to pick up*, *go to drop*, *faster*, *slower*, *calibrate*. The GUI shows what was understood, and its *Voice* switch turns the microphone off.
 
-**Safety.** Exactly one source commands the wheels at a time (`control_mux`); manual commands are scaled by the speed slider (at most the robot's 0.22 m/s), acceleration-limited, and replaced by a stop if they stop arriving for 0.3 s. The arm follows its target at up to 0.10 m/s through the same inverse kinematics as the mission, stays inside a workspace it can reach, and stops at the last reachable point if asked to go further.
+**Safety.** Exactly one source commands the wheels at a time (`control_mux`); manual commands are scaled by the speed slider (at most the robot's 0.22 m/s), acceleration-limited, and replaced by a stop if they stop arriving for 0.3 s. The arm follows its target at up to 0.10 m/s through the same inverse kinematics as the mission, stays inside a workspace it can reach, and stops at the last reachable point if asked to go further. While the cube is held, opening the gripper releases it at once only when the LiDAR sees a pedestal in front and the gripper is over its top; anywhere else the release has to be held for 2 seconds (the GUI says so), so an open hand by accident does not drop the cube.
 
 | Package | Contents |
 |---|---|
