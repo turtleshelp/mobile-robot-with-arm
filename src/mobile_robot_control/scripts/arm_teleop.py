@@ -30,16 +30,17 @@ import time
 
 import rclpy
 from rclpy.node import Node
-from rclpy.qos import DurabilityPolicy, QoSProfile
+from rclpy.qos import DurabilityPolicy, QoSProfile, qos_profile_sensor_data
 
 from builtin_interfaces.msg import Duration
 from geometry_msgs.msg import PointStamped
-from sensor_msgs.msg import JointState
+from sensor_msgs.msg import JointState, LaserScan
 from std_msgs.msg import Bool, Empty, Float64MultiArray, String
 from std_srvs.srv import Trigger
 from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
 from mobile_robot_control import arm_kinematics as K
+from mobile_robot_control import pedestal as P
 
 ARM_JOINTS = ['joint1', 'joint2', 'joint3', 'joint4']
 MANUAL = ('gesture', 'keyboard')
@@ -47,6 +48,10 @@ MANUAL = ('gesture', 'keyboard')
 GRIPPER_OPEN = 0.4       # N per finger (same as the mission)
 GRIPPER_GRASP = -0.2
 GRIPPER_DEBOUNCE = 0.3   # s a new gripper request must hold
+# Releasing a held cube anywhere but over a pedestal must be held this
+# long (an open hand by accident must not drop it)
+FORCED_RELEASE = 2.0     # s
+GRIPPER_FRESH = 0.5      # s; older requests are ignored
 
 
 def latched():
@@ -98,6 +103,12 @@ class ArmTeleop(Node):
                                  latched())
         self.create_subscription(Bool, '/grasp/held', self._held_cb,
                                  latched())
+        self.latest_scan = None
+        self.create_subscription(LaserScan, '/scan', self._scan_cb,
+                                 qos_profile_sensor_data)
+        self.hint_pub = self.create_publisher(String, '/grasp/release_hint',
+                                              latched())
+        self.hint = None
         self.create_subscription(JointState, '/joint_states',
                                  self._joint_cb, 10)
         self.create_subscription(Empty, '/teleop/arm_home', self._home_cb, 10)
@@ -129,6 +140,7 @@ class ArmTeleop(Node):
             self.req_baseline = None
             self.req_change = None
             self.gripper_closed = None
+            self._set_hint(None)
         self.mode = mode
 
     def _held_cb(self, msg):
@@ -138,6 +150,25 @@ class ArmTeleop(Node):
         pos = dict(zip(msg.name, msg.position))
         if all(j in pos for j in ARM_JOINTS):
             self.joints = [pos[j] for j in ARM_JOINTS]
+
+    def _scan_cb(self, msg):
+        self.latest_scan = msg
+
+    def _over_pedestal(self):
+        """(ok, reason) for releasing the held cube right now."""
+        scan = self.latest_scan
+        if scan is None or self.cmd is None:
+            return False, 'no LiDAR data'
+        ped = P.find_pedestal(scan.ranges, scan.angle_min,
+                              scan.angle_increment, scan.range_min,
+                              scan.range_max)
+        x, y, z, _p = K.fk(self.joints) if self.joints else (*self.cmd, 0)
+        return P.gripper_over_pedestal((x, y, z), ped)
+
+    def _set_hint(self, text):
+        if text != self.hint:
+            self.hint = text
+            self.hint_pub.publish(String(data=text or ''))
 
     def _home_cb(self, _msg):
         if self.mode in MANUAL:
@@ -229,18 +260,37 @@ class ArmTeleop(Node):
         if entry is None:
             return
         req = entry[0]
+        if now - entry[1] > GRIPPER_FRESH:
+            # The source went quiet (hand out of view, keys released): a
+            # change that was being held does not count any more
+            self.req_change = None
+            self._set_hint(None)
+            return
 
         if self.req_baseline is None:
             self.req_baseline = req
             return
         if req == self.req_baseline:
             self.req_change = None
+            self._set_hint(None)
             return
         if self.req_change is None or self.req_change[0] != req:
             self.req_change = (req, now)
             return
-        if now - self.req_change[1] < GRIPPER_DEBOUNCE:
+
+        hold = GRIPPER_DEBOUNCE
+        if not req and self.held:
+            ok, why = self._over_pedestal()
+            if not ok:
+                # Drop protection: only a long, deliberate release
+                hold = FORCED_RELEASE
+                left = max(0.0, FORCED_RELEASE - (now - self.req_change[1]))
+                self._set_hint(
+                    f'Release only above a pedestal ({why}). Keep it open '
+                    f'{left:.1f} s more to drop the cube anyway.')
+        if now - self.req_change[1] < hold:
             return
+        self._set_hint(None)
 
         self.req_baseline = req
         self.req_change = None

@@ -45,7 +45,7 @@ class StubNode:
             mode='keyboard', webcam=None, camera=None, gesture={},
             joints=list(K.HOME), gripper=0.019, wheels=(0.0, 0.0),
             mission='ready', held=False, max_speed=0.15, map_msg=None,
-            voice={})
+            voice={}, release_hint='')
         self.pose = (0.0, 0.0, 0.0)
 
     def robot_pose(self):
@@ -247,3 +247,15 @@ def test_voice_switch_and_heard_command(win):
     node.state['voice'] = {'mic': 'microphone not available'}
     w.tick()
     assert 'not available' in w.heard.text()
+
+
+def test_release_hint_notice(win):
+    w, node = win
+    w.tick()
+    assert not w.notice.isVisibleTo(w)
+    node.state['release_hint'] = 'Release only above a pedestal'
+    w.tick()
+    assert w.notice.isVisibleTo(w) and 'pedestal' in w.notice.text()
+    node.state['release_hint'] = ''
+    w.tick()
+    assert not w.notice.isVisibleTo(w)

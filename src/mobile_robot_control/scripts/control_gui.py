@@ -106,6 +106,10 @@ class GuiNode(Node):
         self.voice = {}
         self.create_subscription(String, '/voice/state', self._voice_cb,
                                  latched())
+        self.release_hint = ''
+        self.create_subscription(String, '/grasp/release_hint',
+                                 lambda m: self._set('release_hint', m.data),
+                                 latched())
         self.sens_pub = self.create_publisher(Float32, '/gesture/sensitivity',
                                               10)
 
@@ -187,7 +191,7 @@ class GuiNode(Node):
                 gripper=self.gripper, wheels=self.wheels,
                 mission=self.mission, held=self.held,
                 max_speed=self.max_speed, map_msg=self.map_msg,
-                voice=dict(self.voice))
+                voice=dict(self.voice), release_hint=self.release_hint)
 
 
 def to_pixmap(msg, width, height):
@@ -735,6 +739,15 @@ class ControlWindow(QWidget):
         modes.addWidget(stop)
         root.addLayout(modes)
 
+        # Warnings that need attention now (e.g. drop protection)
+        self.notice = QLabel('')
+        self.notice.setWordWrap(True)
+        self.notice.setStyleSheet(
+            'background: #faeeda; color: #633806; border: 1px solid #ef9f27;'
+            ' border-radius: 6px; padding: 5px 8px; font-weight: 600;')
+        self.notice.setVisible(False)
+        root.addWidget(self.notice)
+
         # Video
         videos = QHBoxLayout()
         self.webcam = self._video(videos, 'Webcam: hand tracking',
@@ -971,6 +984,10 @@ class ControlWindow(QWidget):
         self.arm.set('held', 'in gripper' if snap['held'] else 'not held')
 
         self.mission.set('state', snap['mission'])
+        hint = snap.get('release_hint') or ''
+        if hint != self.notice.text():
+            self.notice.setText(hint)
+            self.notice.setVisible(bool(hint))
         v = snap.get('voice') or {}
         mic = v.get('mic', '')
         if mic and mic != 'listening':
