@@ -979,8 +979,7 @@ class ControlWindow(QWidget):
             self.arm.set('ee', f'({x:.2f}, {y:+.2f}, {z:.2f}) m')
         if snap['gripper'] is not None:
             g = snap['gripper']
-            self.arm.set('fingers', 'open' if g > 0.015 else
-                         f'closed ({g * 2000:.0f} mm gap)')
+            self.arm.set('fingers', 'open' if g > 0.015 else 'closed')
         self.arm.set('held', 'in gripper' if snap['held'] else 'not held')
 
         self.mission.set('state', snap['mission'])
