@@ -7,6 +7,10 @@
   <xacro:arg name="use_sim" default="true"/>
   <xacro:arg name="use_fake_hardware" default="false"/>
   <xacro:arg name="fake_sensor_commands" default="false"/>
+  <!-- Topic the wheels obey. With manual control the control mux sits
+       in front of them (cmd_vel_robot); otherwise Nav2 drives them
+       directly on cmd_vel. -->
+  <xacro:arg name="cmd_vel_topic" default="cmd_vel"/>
 
 <!-- Official ROBOTIS OpenMANIPULATOR-X -->
 <xacro:include filename="$(find turtlebot3_manipulation_description)/urdf/open_manipulator_x.urdf.xacro"/>
@@ -572,6 +576,10 @@
 
       <ros>
         <namespace>/</namespace>
+        <!-- The ROS 2 plugin always subscribes to cmd_vel
+             (command_topic below is ignored), so pick the topic
+             with a remapping -->
+        <remapping>cmd_vel:=$(arg cmd_vel_topic)</remapping>
       </ros>
 
       <update_rate>50</update_rate>

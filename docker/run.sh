@@ -6,6 +6,8 @@
 #   docker/run.sh build     colcon build the workspace inside the container
 #   docker/run.sh sim       terminal 1: Gazebo, Nav2, MoveIt (extra args go to the launch)
 #   docker/run.sh mission   terminal 2: the pick-and-place mission
+#   docker/run.sh control   simulation + control GUI, gestures, keyboard
+#                           and the mission (runs in Automatic mode)
 #   docker/run.sh shell     an interactive shell in the container
 set -euo pipefail
 
@@ -51,11 +53,31 @@ ensure_container() {
     fi
   fi
 
+  # Webcam for gesture control (CAMERA=/dev/videoN to pick another)
+  local cam_args=()
+  local cam="${CAMERA:-/dev/video0}"
+  if [ -e "$cam" ]; then
+    cam_args=(--device "$cam")
+    local vgid; vgid=$(getent group video | cut -d: -f3 || true)
+    [ -n "$vgid" ] && cam_args+=(--group-add "$vgid")
+  else
+    echo "No webcam at $cam: gesture control will not see your hands" >&2
+  fi
+
+  # Microphone for voice commands, through the desktop's audio server
+  local audio_args=()
+  local pulse="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/pulse/native"
+  if [ -S "$pulse" ]; then
+    audio_args=(-v "$pulse:/tmp/pulse.sock" -e PULSE_SERVER=unix:/tmp/pulse.sock)
+  else
+    echo "No audio server socket: voice commands will be off" >&2
+  fi
+
   docker run -d --name "$NAME" \
     --net=host --ipc=host \
     -e DISPLAY="${DISPLAY:-:0}" -e QT_X11_NO_MITSHM=1 \
     -v /tmp/.X11-unix:/tmp/.X11-unix:rw \
-    "${xauth_args[@]}" "${gpu_args[@]}" \
+    "${xauth_args[@]}" "${gpu_args[@]}" "${cam_args[@]}" "${audio_args[@]}" \
     -v "$WS:/ws" \
     "$IMAGE" sleep infinity > /dev/null
 }
@@ -70,8 +92,9 @@ case "$cmd" in
   image)   image ;;
   build)   ensure_container; in_container "colcon build --symlink-install $*" ;;
   sim)     ensure_container; in_container "ros2 launch mobile_robot_bringup mobile_manipulation.launch.py $*" ;;
+  control) ensure_container; in_container "ros2 launch mobile_robot_bringup mobile_manipulation.launch.py manual_control:=true camera_device:=${CAMERA:-/dev/video0} $*" ;;
   mission) ensure_container; in_container "ros2 run mobile_robot_bringup mobile_manipulation_mission.py $*" ;;
   shell)   ensure_container; in_container "bash" ;;
   stop)    docker rm -f "$NAME" > /dev/null && echo "container stopped" ;;
-  *) echo "usage: $0 {image|build|sim|mission|shell|stop}"; exit 1 ;;
+  *) echo "usage: $0 {image|build|sim|mission|control|shell|stop}"; exit 1 ;;
 esac

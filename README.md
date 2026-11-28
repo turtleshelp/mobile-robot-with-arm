@@ -30,6 +30,11 @@ Built with **ROS 2 Humble**, **Gazebo Classic 11**, **Nav2** and **MoveIt 2** on
   - an effort-controlled gripper
 - **Safety checks:** localization is checked on arrival at each pedestal, the arm's path is checked before moving near the cube, and the grasp is verified before lifting
 - **One-command bringup:** Gazebo, `ros2_control`, AMCL, Nav2 and MoveIt start together
+- **Manual control** ([details](#manual-control-gestures-voice-keyboard-and-gui)): a control GUI switches between the autonomous mission and manual control at any time
+  - hand gestures from a webcam (MediaPipe Hands): left hand drives, right hand moves the arm, pinch grabs
+  - offline voice commands (Vosk), keyboard control
+  - assists: click a goal on the map, or let the robot grab or place the cube for you
+  - safety: one command source at a time, dead-man stop, speed limits, and drop protection for a held cube
 
 ## How it fits together
 
@@ -176,6 +181,58 @@ docker/run.sh mission
 
 **GPU.** With an NVIDIA GPU, install the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html) and run `sudo nvidia-ctk runtime configure --runtime=docker && sudo systemctl restart docker`; `run.sh` then renders on the NVIDIA GPU, also on laptops where the integrated GPU drives the screen. Without it, rendering runs on the CPU, which works but is noticeably slower. The container's Ubuntu 22.04 graphics drivers do not support recent Intel integrated GPUs (for example Arrow Lake), so these are not used by default; to try one anyway, run `docker/run.sh stop` and then `GPU=intel docker/run.sh sim`. The GPU choice is made when the container starts.
 
+## Manual control: gestures, voice, keyboard and GUI
+
+The robot can also be driven by hand, and the arm moved, with hand gestures in front of a webcam, with voice commands or with the keyboard. A control GUI switches between automatic and manual control at any time.
+
+```bash
+# Simulation, control GUI, gesture and keyboard control, and the mission
+docker/run.sh control            # with Docker (CAMERA=/dev/video2 picks another webcam)
+ros2 launch mobile_robot_bringup mobile_manipulation.launch.py manual_control:=true
+```
+
+The Docker image has everything this needs. Without Docker, also install `pip3 install "numpy<2" mediapipe==0.10.14 PySide6==6.7.3 vosk==0.3.45` and `pulseaudio-utils`, and unpack the [Vosk small English model](https://alphacephei.com/vosk/models) to `/opt/vosk-model` (or pass `voice:=false`).
+
+![Control GUI](docs/media/control_gui.png)
+
+*The control GUI after an automatic run: robot camera with the detected cube on the drop pedestal, the map with the robot, status panels and the gesture guide. (The webcam view is empty here.)*
+
+The GUI starts in **Stopped**. Its mode buttons choose who controls the robot:
+
+| Mode | What drives the robot |
+|---|---|
+| Automatic | the pick-and-place mission (Nav2, docking, arm) |
+| Manual: gestures | your hands in front of the webcam |
+| Manual: keyboard | the keys below, while the GUI window has focus |
+| Assist | the robot, for a task asked for in manual control (see below) |
+| Stop (red button, or Esc) | nothing: the robot stands still |
+
+Leaving Automatic pauses the mission: its current motion is cancelled. Choosing Automatic again resumes it from the last safe step, using what happened in between: if the cube is in the gripper (also after a manual grasp), the robot carries it to the drop pedestal; otherwise it starts again from driving to the pickup pedestal.
+
+**Gestures.** The mirrored webcam image is split in two halves. The left hand drives the base like a joystick: move it up, down, left or right of the circle to drive forward, back or turn, further for faster. The right hand moves the arm: side to side swings it, up and down sets the height, and moving the hand closer to the camera reaches further. Pinch thumb and index finger to close the gripper, open the hand to open it. A fist stops the base (left) or freezes the arm (right); a hand that leaves the view stops it too.
+
+**Keyboard.** `W`/`S` drive, `A`/`D` turn, `I`/`K` arm up/down, `J`/`L` swing the arm, `U`/`O` reach in/out, `Space` closes or opens the gripper, `H` moves the arm home, `Esc` stops.
+
+**Calibration and sensitivity.** *Calibrate hands* in the gesture guide: hold both hands open and relaxed where they are comfortable for 3 seconds; that becomes the centre for driving and for the arm, and the hand's distance from the camera the middle of the reach. The *Sensitivity* slider sets how far the hands must move. Both are kept in `.gesture_settings.json` in the workspace.
+
+**Assists.** In manual control the robot can do a task itself and then hand control back:
+
+- *Drive to goal*: click a goal on the map (drag from it to set the heading); the arm folds in and Nav2 drives there.
+- *Auto grab*: with the robot roughly in front of a pedestal (0.4 to 1 m), it checks with the LiDAR that it is a pedestal, aligns, finds the cube with the camera, docks and picks it up.
+- *Auto place*: the same, placing the cube on the pedestal in front.
+
+Choosing any mode or Stop cancels an assist.
+
+**Voice.** Offline speech recognition (Vosk, small English model; nothing leaves the computer) from the default microphone. "Stop" works on its own; everything else starts with "robot": *automatic*, *gestures*, *keyboard*, *home*, *grab* / *pick up*, *place* / *put down*, *go to pick up*, *go to drop*, *faster*, *slower*, *calibrate*. The GUI shows what was understood, and its *Voice* switch turns the microphone off.
+
+**Safety.** Exactly one source commands the wheels at a time (`control_mux`); manual commands are scaled by the speed slider (at most the robot's 0.22 m/s), acceleration-limited, and replaced by a stop if they stop arriving for 0.3 s. The arm follows its target at up to 0.10 m/s through the same inverse kinematics as the mission, stays inside a workspace it can reach, and stops at the last reachable point if asked to go further. While the cube is held, opening the gripper releases it at once only when the LiDAR sees a pedestal in front and the gripper is over its top; anywhere else the release has to be held for 2 seconds (the GUI says so), so an open hand by accident does not drop the cube.
+
+| Package | Contents |
+|---|---|
+| `mobile_robot_control` | control mux, arm teleop, gesture node (MediaPipe Hands), voice node (Vosk), control GUI (PySide6) with map and assists, shared arm kinematics |
+
+Without `manual_control:=true` nothing changes: Nav2 drives the wheels directly and the mission runs once, as above.
+
 ## Results
 
 Every run starts a fresh simulation, and a run only counts as a success if Gazebo shows the cube upright on the drop pedestal afterwards.
@@ -204,7 +261,9 @@ tools/record_demo.sh       # one recorded mission, cut into an MP4 and a GIF (ne
 - **Simple perception:** the detector looks for one saturated red object, so it assumes the cube is the only red thing in view. The cube's height is taken from the known pedestal; x and y come from the camera. The cube must sit near the front edge of the pedestal (within about 2.5 cm), otherwise the gripper palm would hit the pedestal; the mission checks this and refuses instead.
 - **Localization:** in one early run, AMCL started with a wrong position; the cause could not be reproduced in later runs. AMCL now sets its own start pose, and the mission checks that the pedestal is where the map says before the arm moves, so a localization error stops the mission safely instead of grasping at the wrong place.
 - **Release is not checked:** in one run Gazebo became unstable while the cube was being released, and the robot and cube were thrown out of the arena, but the mission still printed `MISSION COMPLETE`. Results are therefore always judged by Gazebo's ground truth. A check after placing is planned.
-- **Speed:** the simulation runs at about 0.3–0.5× real time on a modest laptop.
+- **Manual arm control is not collision-checked:** the arm stays inside a reachable workspace, but nothing stops it from being pushed into a pedestal or the robot body. When that happens, Gazebo Classic's physics can become unstable and throw the robot out of the arena. The automatic assists use the mission's collision-safe approach instead; a keep-out zone around the pedestals for manual control is planned.
+- **Gestures and voice:** hand tracking needs reasonable light and both hands in view; the voice model is English only and listens for a fixed set of phrases.
+- **Speed:** the simulation runs at about 0.3–0.5× real time on a modest laptop with CPU rendering, and at about 0.9× with an NVIDIA GPU.
 
 ## Documentation
 

@@ -20,3 +20,7 @@ Thumbs.db
 
 # External ROBOTIS dependency
 src/turtlebot3_manipulation/
+
+# Per-user gesture calibration (mobile_robot_control)
+.gesture_settings.json
+.gesture_settings.json.tmp
